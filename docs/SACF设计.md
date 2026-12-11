@@ -2,6 +2,8 @@
 
 > 对应论文 4.4 节；代码 `renderformer/hybrid/sacf.py`、`renderformer/hybrid/sacf_data.py`、
 > `renderformer/hybrid/confidence.py`；工具 `tools/sacf_build_dataset.py`、`tools/sacf_train.py`、`tools/sacf_eval.py`
+>
+> 跳过帧的接口、训练权重与留出场景结果见 [SACF 与光流复用实测](SACF与光流复用实测.md)。下文保留原设计和其中的验收指标。
 
 ---
 
@@ -75,7 +77,7 @@ python tools/sacf_eval.py --bench --resolution 256
 |---|---|---|
 | 参数量 | < 0.5 M | 476 K ✅ |
 | 单帧延迟 | < 5 ms @256²（GPU） | 待实测（`--bench`） |
-| 大运动序列 absL1 | 相对 H3 下降 ≥ 15% | 待训练后评测 |
+| 大运动序列 absL1 | 相对 H3 下降 ≥ 15% | 见 [跳过帧端到端对照](SACF与光流复用实测.md#实验结果) |
 | α_map 可视化 | 遮挡/边缘处变暗 | 待训练后看图 |
 
 ## 7. 已知局限
@@ -89,4 +91,4 @@ python tools/sacf_eval.py --bench --resolution 256
 
 - 用 Blender GBuffer 替换深度反推特征（依赖被排除的 3.5）；
 - 在真实 Blender 视口里做在线评测（依赖被排除的 3.5）；
-- 跨场景泛化协议（P1）。
+- 更大规模的跨场景泛化评测。

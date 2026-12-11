@@ -1,21 +1,5 @@
 # -*- coding: utf-8 -*-
-"""I3b：学习光流 + 前向-后向遮挡检测 + 遮挡感知填充。
-
-两级路线（论文 4.5 的落地顺序）：
-  I3a（已实现，见 `depth_warp.py`）：真实深度 + 前后向一致性 + push-pull 填洞，无训练；
-  I3b（本模块）：用网络估计 dense flow 替代几何投影，处理 I3a 仍然失败的大转角 / 非线性运动。
-
-当前状态（务必如实写进论文）：
-  - `FlowNet` 是**结构与训练接口**，仓库里没有训练好的权重；
-  - 为此 `flow_from_geometry()` 提供了一个"解析光流"（由两帧深度 + 相机矩阵算出），
-    可以直接替代 `analytic_plane_depth` 做消融，不依赖训练；
-  - 结论层面：在拿到 I3b 权重之前，4.5 的定量结果应只声称 I3a（真实深度 + 遮挡判据 + 填洞）。
-
-监督来源（写清楚，避免被问倒）：
-  1. 用渲染器的 motion vector（由深度 + 相机矩阵解析得到）当伪标签，自监督微调；
-  2. 用光度一致性损失（warp 后亮度差）+ 平滑项做无监督训练；
-  3. 若将来接入 Blender，可用 Cycles 的 motion pass 做真值。
-"""
+"""Analytic and learned flow for keyframe reprojection and visibility tests."""
 
 from __future__ import annotations
 
@@ -55,14 +39,9 @@ class _Conv(nn.Module):
 
 
 class FlowNet(nn.Module):
-    """轻量 encoder-decoder：输入前后帧深度（+梯度），输出像素级光流。
+    """Predict a pixel displacement residual over the analytic flow."""
 
-    输入 6 通道：[depth_src, depth_dst, ∇depth_src(2), ∇depth_dst(2)]（已归一化）
-    输出 2 通道：[du, dv]（单位：像素）
-    参数量约 0.1 M（base=16），远小于 RAFT-S（~1 M）。
-    """
-
-    IN_CHANNELS = 6
+    IN_CHANNELS = 16
 
     def __init__(self, base: int = 16):
         super().__init__()
@@ -74,6 +53,8 @@ class FlowNet(nn.Module):
         self.d2 = _Conv(b * 4 + b * 2, b * 2)
         self.d1 = _Conv(b * 2 + b, b)
         self.head = nn.Conv2d(b, 2, 3, padding=1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         s1 = self.e1(x)
@@ -83,22 +64,49 @@ class FlowNet(nn.Module):
         y = self.d2(torch.cat([y, s2], dim=1))
         y = F.interpolate(y, size=s1.shape[-2:], mode="bilinear", align_corners=False)
         y = self.d1(torch.cat([y, s1], dim=1))
-        return self.head(y)
+        depth = x[:, :1]
+        # Coarse depth is most ambiguous near discontinuities. Preserve the
+        # geometric prior on smooth surfaces, especially during small motions.
+        depth_range = F.max_pool2d(depth, 5, stride=1, padding=2)
+        depth_range += F.max_pool2d(-depth, 5, stride=1, padding=2)
+        edge_weight = (4.0 * (depth_range - 0.015)).clamp(0.0, 1.0)
+        return self.head(y) * edge_weight + x[:, -2:] * x.shape[-1]
 
 
-def _depth_feats(depth_src: torch.Tensor, depth_dst: torch.Tensor, scale: float = 20.0) -> torch.Tensor:
-    """把两帧深度整理成 6 通道输入（含一阶梯度），形状 [B*N,6,H,W]。"""
-    if depth_src.dim() == 5:
-        b, n, h, w, _ = depth_src.shape
-        ds = depth_src.reshape(b * n, h, w, 1)
-        dd = depth_dst.reshape(b * n, h, w, 1)
-    else:  # pragma: no cover
-        ds, dd = depth_src, depth_dst
-    ds = (ds.clamp(0, scale) / scale).permute(0, 3, 1, 2)
-    dd = (dd.clamp(0, scale) / scale).permute(0, 3, 1, 2)
-    gs = torch.cat([ds[:, :, :, 1:] - ds[:, :, :, :-1], torch.zeros_like(ds[:, :, :, :1])], dim=3)
-    gd = torch.cat([dd[:, :, :, 1:] - dd[:, :, :, :-1], torch.zeros_like(dd[:, :, :, :1])], dim=3)
-    return torch.cat([ds, dd, gs, gd], dim=1)
+def flow_features(depth_dst, depth_src, color_dst, color_src, fov_dst, fov_src, flow):
+    """Pack destination and reference depth, RGB, normals and a geometric prior."""
+    from renderformer.hybrid.sacf_data import normals_from_depth
+
+    def features(depth, color, fov):
+        normal = normals_from_depth(depth, fov) * (depth > 0)
+        return torch.cat((torch.log1p(depth.clamp_min(0)),
+                          torch.log1p(color.clamp_min(0)), normal), dim=-1)
+
+    b, n, h, w, _ = flow.shape
+    packed = torch.cat((features(depth_dst, color_dst, fov_dst),
+                        features(depth_src, color_src, fov_src), flow / w), dim=-1)
+    return packed.reshape(b * n, h, w, -1).permute(0, 3, 1, 2).contiguous()
+
+
+def coarsen_flow_depth(depth: torch.Tensor, scale: float) -> torch.Tensor:
+    if scale == 1.0:
+        return depth
+    b, n, h, w, _ = depth.shape
+    size = (max(1, round(h * scale)), max(1, round(w * scale)))
+    flat = depth.reshape(b * n, 1, h, w)
+    coarse = F.interpolate(flat, size=size, mode="nearest-exact")
+    return F.interpolate(coarse, size=(h, w), mode="nearest-exact").reshape_as(depth)
+
+
+def save_flow_net(net: FlowNet, path: str | Path, meta: dict) -> None:
+    torch.save({"state_dict": net.state_dict(), "base": net.base, "meta": meta}, path)
+
+
+def load_flow_net(path: str | Path, device=None) -> FlowNet:
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    net = FlowNet(base=state["base"])
+    net.load_state_dict(state["state_dict"])
+    return net.to(device).eval()
 
 
 def flow_from_geometry(
@@ -117,7 +125,8 @@ def flow_from_geometry(
     from renderformer.hybrid.sacf_data import motion_from_depth
 
     motion, valid = motion_from_depth(depth_dst, c2w_src, fov_src, c2w_dst, fov_dst)
-    return motion, valid
+    valid = valid * (torch.isfinite(depth_dst) & (depth_dst > 0))
+    return torch.where(valid.bool(), motion, 0.0), valid
 
 
 @torch.no_grad()
@@ -147,13 +156,15 @@ def warp_with_flow(
     )
     grid_x = xs[None, None] + flow[..., 0]
     grid_y = ys[None, None] + flow[..., 1]
-    gx = (grid_x / (w - 1)) * 2.0 - 1.0
-    gy = (grid_y / (h - 1)) * 2.0 - 1.0
+    gx = (grid_x / max(w - 1, 1)) * 2.0 - 1.0
+    gy = (grid_y / max(h - 1, 1)) * 2.0 - 1.0
     grid = torch.stack([gx, gy], dim=-1).reshape(b * n, h, w, 2)
     src = image.float().reshape(b * n, h, w, c).permute(0, 3, 1, 2)
-    out = F.grid_sample(src, grid, mode=mode, align_corners=True, padding_mode="zeros")
+    out = F.grid_sample(src, grid.float(), mode=mode, align_corners=True, padding_mode="zeros")
     out = out.reshape(b, n, c, h, w).permute(0, 1, 3, 4, 2)
-    valid = ((grid_x >= 0) & (grid_x <= w - 1) & (grid_y >= 0) & (grid_y <= h - 1)).float().unsqueeze(-1)
+    eps = 1e-4  # Same-camera round trips can differ by floating-point round-off.
+    valid = ((grid_x >= -eps) & (grid_x <= w - 1 + eps)
+             & (grid_y >= -eps) & (grid_y <= h - 1 + eps)).float().unsqueeze(-1)
     return out, valid
 
 
@@ -163,6 +174,7 @@ def fwd_bwd_occlusion(
     flow_bwd: torch.Tensor,
     *,
     tau: float = 1.0,
+    backward_valid: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """前向-后向一致性校验。
 
@@ -170,29 +182,39 @@ def fwd_bwd_occlusion(
     flow_bwd: 帧 t-1 → t
     判据：|flow_fwd(x) + flow_bwd(x + flow_fwd(x))| > tau  → 遮挡
     """
-    b, n, h, w, _ = flow_fwd.shape
-    device = flow_fwd.device
-    ys, xs = torch.meshgrid(
-        torch.arange(h, device=device, dtype=flow_fwd.dtype),
-        torch.arange(w, device=device, dtype=flow_fwd.dtype),
-        indexing="ij",
-    )
-    sx = xs[None, None] + flow_fwd[..., 0]
-    sy = ys[None, None] + flow_fwd[..., 1]
-    gx = (sx / (w - 1)) * 2.0 - 1.0
-    gy = (sy / (h - 1)) * 2.0 - 1.0
-    grid = torch.stack([gx, gy], dim=-1).reshape(b * n, h, w, 2)
-    back = F.grid_sample(
-        flow_bwd.float().reshape(b * n, h, w, 2).permute(0, 3, 1, 2),
-        grid,
-        mode="bilinear",
-        align_corners=True,
-        padding_mode="zeros",
-    ).reshape(b, n, 2, h, w).permute(0, 1, 3, 4, 2)
+    back, within = warp_with_flow(flow_bwd, flow_fwd)
     err = (flow_fwd + back).norm(dim=-1, keepdim=True)
-    outside = ((sx < 0) | (sx > w - 1) | (sy < 0) | (sy > h - 1)).float().unsqueeze(-1)
-    occ = ((err > tau).float() + outside).clamp(0.0, 1.0)
+    reject = (err > tau) | ~torch.isfinite(err) | (within == 0)
+    if backward_valid is not None:
+        support, _ = warp_with_flow(backward_valid, flow_fwd)
+        reject |= support < 0.999
+    occ = reject.float()
     return occ, occ.flatten(1).mean(dim=1)
+
+
+def bidirectional_flow(depth_dst, depth_src, color_dst, color_src, c2w_dst, fov_dst,
+                       c2w_src, fov_src, *, net=None, depth_scale=1.0):
+    """Return destination-to-keyframe and keyframe-to-destination displacement."""
+    depth_dst = coarsen_flow_depth(depth_dst, depth_scale)
+    depth_src = coarsen_flow_depth(depth_src, depth_scale)
+    forward, valid = flow_from_geometry(depth_dst, c2w_src, fov_src, c2w_dst, fov_dst)
+    backward, back_valid = flow_from_geometry(depth_src, c2w_dst, fov_dst, c2w_src, fov_src)
+    if net is not None:
+        inputs = flow_features(depth_dst, depth_src, color_dst, color_src, fov_dst, fov_src, forward)
+        reverse = flow_features(depth_src, depth_dst, color_src, color_dst, fov_src, fov_dst, backward)
+        prediction = net(torch.cat((inputs, reverse))).permute(0, 2, 3, 1)
+        fwd, bwd = prediction.chunk(2)
+        forward, backward = fwd.reshape_as(forward), bwd.reshape_as(backward)
+        # A learned correspondence can recover a coarse-depth miss.
+        valid, back_valid = torch.ones_like(valid), torch.ones_like(back_valid)
+    return forward, backward, valid, back_valid
+
+
+def reprojection_keep(flow, backward, valid, back_valid, depth_dst, depth_src, *, tau):
+    """Reject missing surfaces and inconsistent round trips before sampling history."""
+    occ, _ = fwd_bwd_occlusion(flow, backward, tau=tau,
+                               backward_valid=back_valid * (depth_src > 0))
+    return valid * (depth_dst > 0) * (1.0 - occ)
 
 
 def save_flow(path: str | Path, flow: torch.Tensor, meta: Optional[dict] = None) -> None:

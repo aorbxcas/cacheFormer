@@ -37,12 +37,15 @@ from renderformer.c1.depth_warp import (
     warp_image,
 )
 from renderformer.c1.flow_warp import (
-    flow_from_geometry,
-    fwd_bwd_occlusion,
+    bidirectional_flow,
+    load_flow_net,
+    reprojection_keep,
     warp_with_flow,
 )
 from renderformer.c1.residual_head import ResidualIndirectHead, fuse_direct_indirect
 from renderformer.cache.vi_cache import ViewIndependentCache, scene_fingerprint
+from renderformer.hybrid.sacf import load_sacf
+from renderformer.hybrid.sacf_data import normals_from_depth, pack_features, reprojection_confidence
 
 if False:  # TYPE_CHECKING
     from renderformer.pipelines.rendering_pipeline import RenderFormerRenderingPipeline
@@ -88,6 +91,11 @@ class PrunedIndirectPipeline:
         flow_occ_tau: float = 2.0,
         occ_fill: str = "push_pull",
         occ_dilate_iters: int = 3,
+        enable_vi_cache: bool = True,
+        flow_checkpoint: Optional[str] = None,
+        flow_depth_scale: float = 1.0,
+        alpha_mode: str = "global",
+        sacf_checkpoint: Optional[str] = None,
     ):
         if direct_mode not in ("always", "refresh_only", "stub"):
             raise ValueError("direct_mode must be always|refresh_only|stub")
@@ -134,10 +142,24 @@ class PrunedIndirectPipeline:
         # ---- 重投影模式（论文 4.5）----
         # analytic: 旧的过原点平面深度（保持可复现）
         # depth   : 真实深度前向溅射 + 前后向一致性 + 空洞填充（I3a，无需训练）
-        # flow    : 光流（当前用解析光流；接入 FlowNet 权重后即为 I3b）
+        # flow    : 双向解析光流，或由 FlowNet 细化的光流
         if warp_mode not in ("analytic", "depth", "flow"):
             raise ValueError("warp_mode must be analytic|depth|flow")
+        if not 0 < flow_depth_scale <= 1:
+            raise ValueError("flow_depth_scale must be in (0, 1]")
+        if alpha_mode not in ("global", "heuristic", "sacf"):
+            raise ValueError("alpha_mode must be global|heuristic|sacf")
+        if (flow_checkpoint or alpha_mode != "global") and (
+            warp_mode != "flow" or direct_mode != "always" or view_follow != "reproject"
+        ):
+            raise ValueError("FlowNet and spatial confidence require flow + always + reproject")
+        if bool(sacf_checkpoint) != (alpha_mode == "sacf"):
+            raise ValueError("sacf_checkpoint is required exactly when alpha_mode='sacf'")
         self.warp_mode = warp_mode
+        self.flow_depth_scale = float(flow_depth_scale)
+        self.alpha_mode = alpha_mode
+        self.flow_net = load_flow_net(flow_checkpoint, self.device) if flow_checkpoint else None
+        self.sacf = load_sacf(sacf_checkpoint, self.device, temporal_beta=0.0) if sacf_checkpoint else None
         self.z_rel_tol = float(z_rel_tol)
         self.occ_tau = float(occ_tau)
         self.flow_occ_tau = float(flow_occ_tau)
@@ -159,7 +181,11 @@ class PrunedIndirectPipeline:
                 backend="lite", ray_chunk=8192
             )
         self.head = head
-        self.vi_cache = vi_cache if vi_cache is not None else ViewIndependentCache(16)
+        self.vi_cache = vi_cache
+        if enable_vi_cache and self.vi_cache is None:
+            self.vi_cache = ViewIndependentCache(16)
+        if not enable_vi_cache and vi_cache is not None:
+            raise ValueError("vi_cache requires enable_vi_cache=True")
         self.auto_align_direct = auto_align_direct
 
         self._frame_idx = 0
@@ -170,6 +196,7 @@ class PrunedIndirectPipeline:
         self._depth_buffer: Optional[torch.Tensor] = None
         self._c2w_buffer: Optional[torch.Tensor] = None
         self._fov_buffer: Optional[torch.Tensor] = None
+        self._direct_scale = 1.0
 
         self.stats = {
             "frames": 0,
@@ -188,6 +215,10 @@ class PrunedIndirectPipeline:
         self.rf_pipeline.to(device)
         if self.head is not None:
             self.head.to(device)
+        if self.flow_net is not None:
+            self.flow_net.to(device)
+        if self.sacf is not None:
+            self.sacf.to(device)
         return self
 
     def reset(self) -> None:
@@ -199,8 +230,10 @@ class PrunedIndirectPipeline:
         self._depth_buffer = None
         self._c2w_buffer = None
         self._fov_buffer = None
+        self._direct_scale = 1.0
         self._guard_left = 0
-        self.vi_cache.clear()
+        if self.vi_cache is not None:
+            self.vi_cache.clear()
         self.stats = {k: 0 for k in self.stats}
 
     def _scaled_res(self, resolution: int, scale: float) -> int:
@@ -249,11 +282,14 @@ class PrunedIndirectPipeline:
         scene_key: str,
         force: bool,
         c2w: torch.Tensor,
+        resolution: int,
     ) -> Tuple[bool, str]:
         if force or self._i_buffer is None or self._fused_buffer is None:
             return True, "force_or_empty"
         if scene_key != self._last_scene_key:
             return True, "scene_change"
+        if self._fused_buffer.shape[2:4] != (resolution, resolution) or self._c2w_buffer.shape != c2w.shape:
+            return True, "view_shape"
         if self._guard_left > 0:
             return True, "post_change_guard"
         if self._c2w_buffer is not None:
@@ -427,7 +463,7 @@ class PrunedIndirectPipeline:
         fov: torch.Tensor,
         meta: Dict[str, Any],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
-        """I3a / I3b 路径：真实深度（或光流）+ 遮挡判据 + 空洞填充。
+        """深度溅射、遮挡判据和空洞填充。
 
         与 `_skip_reproject` 的区别：
           - 深度来自真实深度缓冲的溅射，而不是过原点平面；
@@ -437,75 +473,56 @@ class PrunedIndirectPipeline:
         """
         assert self._fused_buffer is not None and self._depth_buffer is not None
         t0 = time.perf_counter()
-        b, n, h, w, _ = self._fused_buffer.shape
-
-        occ = None
-        valid = None
-        if self.warp_mode == "flow":
-            flow, flow_valid = flow_from_geometry(
-                self._depth_buffer, self._c2w_buffer, self._fov_buffer, c2w, fov
-            )
-            # 反向光流：目标帧像素 → 缓冲帧位置（dst 是缓冲帧，故用缓冲深度）
-            flow_bwd, _ = flow_from_geometry(
-                self._depth_buffer, c2w, fov, self._c2w_buffer, self._fov_buffer
-            )
-            fused, valid = warp_with_flow(self._fused_buffer, flow)
-            indirect, _ = warp_with_flow(self._i_buffer, flow)
-            hdr_d, _ = warp_with_flow(self._d_buffer, flow)
-            occ, _ratio = fwd_bwd_occlusion(flow, flow_bwd, tau=self.flow_occ_tau)
-            valid = valid * flow_valid
-            meta["flow_mode"] = "geometry"
-        else:
-            depth_dst, hit = splat_depth(
-                self._depth_buffer, self._c2w_buffer, self._fov_buffer, c2w, fov
-            )
-            # 前向溅射在稀疏采样处必然留洞；直接用它当目标深度会让有效像素比例过低，
-            # 从而把每一帧都误判成"洞太大→刷新"。这里先 push-pull 补全深度（只补几何，
-            # 不伪造颜色），再用补全后的深度做逆向采样，遮挡由一致性判据单独给出。
-            hit_ratio = float(hit.mean())
-            # 遮挡判据只在**有真实深度命中**的像素上生效；未命中的区域属于"采样稀疏"，
-            # 由深度 push-pull + 颜色补全处理（记入 depth_fill_ratio），不应算作遮挡，
-            # 否则每个跳过帧都会被误判成"洞太大 → 强制刷新"。
-            occ_raw, _ratio = fwd_bwd_consistency(
-                depth_dst,
-                self._depth_buffer,
-                self._c2w_buffer,
-                self._fov_buffer,
-                c2w,
-                fov,
-                tau=self.occ_tau,
-            )
-            occ = occ_raw * hit
-            if hit_ratio < 0.999:
-                depth_dst = fill_warp_holes(depth_dst, hit, method="push_pull")
-            fused, valid = warp_image(
-                self._fused_buffer,
-                depth_dst,
-                self._depth_buffer,
-                self._c2w_buffer,
-                self._fov_buffer,
-                c2w,
-                fov,
-            )
-            indirect, _ = warp_image(
-                self._i_buffer,
-                depth_dst,
-                self._depth_buffer,
-                self._c2w_buffer,
-                self._fov_buffer,
-                c2w,
-                fov,
-            )
-            hdr_d, _ = warp_image(
-                self._d_buffer,
-                depth_dst,
-                self._depth_buffer,
-                self._c2w_buffer,
-                self._fov_buffer,
-                c2w,
-                fov,
-            )
-            meta["depth_fill_ratio"] = 1.0 - hit_ratio
+        depth_dst, hit = splat_depth(
+            self._depth_buffer, self._c2w_buffer, self._fov_buffer, c2w, fov
+        )
+        # 前向溅射在稀疏采样处必然留洞；直接用它当目标深度会让有效像素比例过低，
+        # 从而把每一帧都误判成"洞太大→刷新"。这里先 push-pull 补全深度（只补几何，
+        # 不伪造颜色），再用补全后的深度做逆向采样，遮挡由一致性判据单独给出。
+        hit_ratio = float(hit.mean())
+        # 遮挡判据只在**有真实深度命中**的像素上生效；未命中的区域属于"采样稀疏"，
+        # 由深度 push-pull + 颜色补全处理（记入 depth_fill_ratio），不应算作遮挡，
+        # 否则每个跳过帧都会被误判成"洞太大 → 强制刷新"。
+        occ_raw, _ratio = fwd_bwd_consistency(
+            depth_dst,
+            self._depth_buffer,
+            self._c2w_buffer,
+            self._fov_buffer,
+            c2w,
+            fov,
+            tau=self.occ_tau,
+        )
+        occ = occ_raw * hit
+        if hit_ratio < 0.999:
+            depth_dst = fill_warp_holes(depth_dst, hit, method="push_pull")
+        fused, valid = warp_image(
+            self._fused_buffer,
+            depth_dst,
+            self._depth_buffer,
+            self._c2w_buffer,
+            self._fov_buffer,
+            c2w,
+            fov,
+        )
+        indirect, _ = warp_image(
+            self._i_buffer,
+            depth_dst,
+            self._depth_buffer,
+            self._c2w_buffer,
+            self._fov_buffer,
+            c2w,
+            fov,
+        )
+        hdr_d, _ = warp_image(
+            self._d_buffer,
+            depth_dst,
+            self._depth_buffer,
+            self._c2w_buffer,
+            self._fov_buffer,
+            c2w,
+            fov,
+        )
+        meta["depth_fill_ratio"] = 1.0 - hit_ratio
 
         keep = (valid * (1.0 - occ)).clamp(0.0, 1.0)
         stats = hole_stats(keep)
@@ -531,6 +548,57 @@ class PrunedIndirectPipeline:
         need_retry = meta["hole_ratio"] > self.max_hole_ratio
         return fused, hdr_d, indirect, need_retry
 
+    def _skip_reproject_flow(self, triangles, texture, vn, mask, c2w, fov, resolution, meta):
+        t0 = time.perf_counter()
+        if self.direct_mode == "always":
+            direct, depth, ms = self._run_direct(triangles, texture, vn, mask, c2w, fov,
+                                                 resolution, resolution)
+            direct = direct * self._direct_scale
+            meta["direct_ms"] = ms
+        else:
+            depth, ms = self._run_depth(triangles, texture, vn, mask, c2w, fov, resolution)
+            meta["depth_ms"] = ms
+            meta["direct_ms"] = 0.0
+
+        flow, backward, valid, back_valid = bidirectional_flow(
+            depth, self._depth_buffer, direct if self.direct_mode == "always" else None,
+            self._d_buffer, c2w, fov, self._c2w_buffer, self._fov_buffer,
+            net=self.flow_net, depth_scale=self.flow_depth_scale,
+        )
+        keep = reprojection_keep(flow, backward, valid, back_valid, depth,
+                                 self._depth_buffer, tau=self.flow_occ_tau)
+        warped, _ = warp_with_flow(self._i_buffer, flow)
+        indirect = self._fill_flow_holes(warped, keep)
+        if self.direct_mode == "stub":
+            direct = torch.zeros_like(indirect)
+        elif self.direct_mode == "refresh_only":
+            warped_direct, _ = warp_with_flow(self._d_buffer, flow)
+            direct = self._fill_flow_holes(warped_direct, keep)
+
+        alpha = 1.0 if self.direct_mode == "stub" else self.alpha
+        if self.alpha_mode != "global":
+            normal = normals_from_depth(depth, fov)
+            motion = torch.where(keep.bool(), flow, 0.0)
+            if self.sacf is None:
+                alpha = reprojection_confidence(depth, normal, motion)
+                meta["alpha_mean"] = float(alpha.mean())
+            else:
+                features = pack_features(depth, normal, motion, indirect)
+                alpha, info = self.sacf.compute(direct + indirect, direct, depth, features=features)
+                meta.update(info)
+        hole_ratio = float(1.0 - keep.mean())
+        meta.update(warp_mode="flow", flow_mode="learned" if self.flow_net else "geometry",
+                    alpha_mode=self.alpha_mode, hole_ratio=hole_ratio, fill_method=self.occ_fill)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        meta["reproject_ms"] = (time.perf_counter() - t0) * 1000.0
+        self.stats["reprojects"] += 1
+        return direct + alpha * indirect, direct, indirect, hole_ratio > self.max_hole_ratio
+
+    def _fill_flow_holes(self, warped, keep):
+        masked = torch.where(keep.bool(), warped, 0.0)
+        return fill_warp_holes(masked, keep, method=self.occ_fill, iters=self.occ_dilate_iters)
+
     @torch.no_grad()
     def _skip_reproject(
         self,
@@ -539,7 +607,7 @@ class PrunedIndirectPipeline:
         meta: Dict[str, Any],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
         """返回 fused, direct, indirect, need_refresh_retry。"""
-        if self.warp_mode in ("depth", "flow"):
+        if self.warp_mode == "depth":
             return self._skip_reproject_geometry(c2w, fov, meta)
         assert self._fused_buffer is not None
         assert self._depth_buffer is not None
@@ -656,20 +724,25 @@ class PrunedIndirectPipeline:
         self.stats["frames"] += 1
 
         key = self._scene_key(triangles, texture, vn, mask, scene_key)
-        refreshed, reason = self._need_refresh(key, force_refresh, c2w)
+        refreshed, reason = self._need_refresh(key, force_refresh, c2w, resolution)
         meta["refresh_reason"] = reason
         meta["scene_key"] = key[:16]
         meta["frame_idx"] = self._frame_idx
 
         if not refreshed and self.view_follow == "reproject":
-            fused, hdr_d, indirect, retry = self._skip_reproject(c2w, fov, meta)
+            if self.warp_mode == "flow":
+                fused, hdr_d, indirect, retry = self._skip_reproject_flow(
+                    triangles, texture, vn, mask, c2w, fov, resolution, meta
+                )
+            else:
+                fused, hdr_d, indirect, retry = self._skip_reproject(c2w, fov, meta)
             if retry:
                 refreshed, reason = True, "hole_ratio"
                 meta["refresh_reason"] = reason
             else:
                 self.stats["skips"] += 1
                 meta["rf_invoked"] = False
-                meta["direct_ms"] = meta.get("reproject_ms", 0.0)
+                meta.setdefault("direct_ms", meta.get("reproject_ms", 0.0))
                 meta["total_ms"] = (time.perf_counter() - t_all) * 1000.0
                 meta["refreshed"] = False
                 self._frame_idx += 1
@@ -683,6 +756,7 @@ class PrunedIndirectPipeline:
 
         if refreshed:
             self.stats["refreshes"] += 1
+            self._direct_scale = 1.0
             hdr_d, depth, hdr_n = self._refresh_direct_and_neural(
                 triangles, texture, mask, vn, c2w, fov, resolution, torch_dtype, meta
             )
@@ -699,6 +773,7 @@ class PrunedIndirectPipeline:
                     if mask_pos.any():
                         scale = (n[mask_pos] / hdr_d[mask_pos]).median().clamp(0.1, 100.0)
                         hdr_d = hdr_d * scale
+                        self._direct_scale = scale
                         meta["align_scale"] = float(scale.item())
                 t_i = time.perf_counter()
                 indirect = self._estimate_indirect(hdr_d, hdr_n, depth)

@@ -1,0 +1,12 @@
+{
+  "net": {"base": 12},
+  "loss": {
+    "w_main": 1.0,
+    "w_conf": 0.15,
+    "w_sup": 0.08,
+    "w_smooth": 0.01,
+    "w_edge": 0.01,
+    "conf_tau": 2.0
+  },
+  "train": {"epochs": 24, "batch_size": 8, "lr": 0.0003}
+}

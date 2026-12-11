@@ -216,6 +216,15 @@ def pack_features(
     return feats
 
 
+def reprojection_confidence(depth, normal, motion):
+    """Heuristic baseline for skip frames using geometry and pixel motion alone."""
+    depth_edge = _grad(torch.log1p(depth.clamp_min(0))).norm(dim=-1, keepdim=True)
+    normal_edge = torch.stack([_grad(channel) for channel in normal.split(1, dim=-1)])
+    normal_edge = normal_edge.square().sum(dim=(0, -1)).sqrt().unsqueeze(-1)
+    displacement = motion.norm(dim=-1, keepdim=True) / depth.shape[-2]
+    return torch.exp(-4.0 * depth_edge - normal_edge - 3.0 * displacement)
+
+
 def alpha_target(
     i_warp: torch.Tensor,
     i_true: torch.Tensor,

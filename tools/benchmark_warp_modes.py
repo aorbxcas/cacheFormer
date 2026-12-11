@@ -37,9 +37,16 @@ from renderformer.c1.depth_warp import (  # noqa: E402
     splat_depth,
     warp_image,
 )
-from renderformer.c1.flow_warp import flow_from_geometry, fwd_bwd_occlusion, warp_with_flow  # noqa: E402
+from renderformer.c1.flow_warp import (  # noqa: E402
+    bidirectional_flow,
+    flow_from_geometry,
+    fwd_bwd_occlusion,
+    reprojection_keep,
+    warp_with_flow,
+)
 from renderformer.hybrid.sacf_data import orbit_from_camera, scene_bounds  # noqa: E402
 from renderformer.utils.metrics import abs_l1  # noqa: E402
+from renderformer.utils.ray_generator import RayGenerator  # noqa: E402
 
 
 def scene_name(h5_path: str) -> str:
@@ -75,8 +82,41 @@ def _dump_triptych(path: Path, ref: torch.Tensor, cf, pred: torch.Tensor) -> Non
 # --------------------------------------------------------------------------- #
 # 自检：合成一个"墙 + 柱子"深度图，验证溅射、遮挡、填洞、光流
 # --------------------------------------------------------------------------- #
+def _check_flow_disocclusion() -> None:
+    resolution = 80
+    keyframe = torch.eye(4).reshape(1, 1, 4, 4)
+    current = keyframe.clone()
+    current[..., 0, 3] = 0.5
+    fov = torch.tensor([[[45.0]]])
+    rays = RayGenerator()
+
+    def render_depth(pose):
+        origin, direction = rays(pose, fov.deg2rad(), resolution)
+        origin = origin[:, :, None, None, :]
+        foreground = -2.0 / direction[..., 2:3]
+        background = -5.0 / direction[..., 2:3]
+        strip = (origin[..., :1] + foreground * direction[..., :1]).abs() < 0.2
+        return torch.where(strip, foreground, background), origin + background * direction
+
+    dst, world = render_depth(current)
+    src, _ = render_depth(keyframe)
+    flow, backward, valid, back_valid = bidirectional_flow(
+        dst, src, None, None, current, fov, keyframe, fov,
+    )
+    keep = reprojection_keep(flow, backward, valid, back_valid, dst, src, tau=2.0).bool()
+    # Select test regions away from the foreground strip's sampling boundary.
+    newly_visible = (dst > 4) & (world[..., :1].abs() * (2.0 / 5.0) < 0.15) & valid.bool()
+    shared = (dst > 4) & (world[..., :1].abs() > 0.8) & valid.bool()
+    assert newly_visible.any() and shared.any()
+    assert not keep[newly_visible].any(), "Newly exposed background must reject history"
+    assert keep[shared].float().mean() > 0.95, "Shared background should retain history"
+    print(f"[selftest] flow rejected {int(newly_visible.sum())} newly exposed pixels, "
+          f"retained {int(keep[shared].sum())}/{int(shared.sum())} shared background pixels")
+
+
 def _selftest() -> int:
     torch.manual_seed(0)
+    _check_flow_disocclusion()
     b, n, h = 1, 1, 64
     base = torch.tensor(
         [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, -2.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
@@ -148,7 +188,13 @@ def _selftest() -> int:
         pipe._c2w_buffer = c2w0
         pipe._fov_buffer = fov0
         meta: Dict = {}
-        fused, _d, _ind, retry = pipe._skip_reproject(c2w1, fov1, meta)
+        if mode == "flow":
+            pipe._run_depth = lambda *args: (dep, 0.0)
+            fused, _d, _ind, retry = pipe._skip_reproject_flow(
+                None, None, None, None, c2w1, fov1, h, meta
+            )
+        else:
+            fused, _d, _ind, retry = pipe._skip_reproject(c2w1, fov1, meta)
         assert torch.isfinite(fused).all(), f"{mode} 输出非有限"
         assert fused.shape == im.shape, f"{mode} 形状 {fused.shape}"
         print(
@@ -156,6 +202,13 @@ def _selftest() -> int:
             f"occ={meta.get('occ_ratio', 0.0):.3f} retry={retry} "
             f"{meta['reproject_ms']:.1f} ms"
         )
+        if mode == "flow":
+            pipe._run_depth = lambda *args: (torch.zeros_like(dep), 0.0)
+            fused, _, indirect, retry = pipe._skip_reproject_flow(
+                None, None, None, None, c2w0, fov0, h, {}
+            )
+            assert retry, "当前帧缺少深度时应触发刷新"
+            assert not fused.any() and not indirect.any(), "无效历史采样应被清除"
     print("[selftest] 三种 warp_mode 的管线集成均通过")
     return 0
 

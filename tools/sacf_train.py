@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, default_collate
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -78,6 +78,10 @@ def _step(net, batch, device, weights) -> Tuple[torch.Tensor, Dict[str, float]]:
     )
 
 
+def _collate(items):
+    return default_collate([vars(item) for item in items])
+
+
 def _selftest() -> int:
     torch.manual_seed(0)
     net = SACFNet()
@@ -125,12 +129,14 @@ def main() -> int:
     ap.add_argument("--device", type=str, default=None)
     ap.add_argument("--num_workers", type=int, default=0)
     ap.add_argument("--base", type=int, default=None, help="U-Net 基础通道数（默认 32）")
+    ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     if args.selftest:
         return _selftest()
     if not args.data_dir:
         ap.error("--data_dir 必填（或 --selftest）")
+    torch.manual_seed(args.seed)
 
     cfg = _load_config(args.config)
     train_cfg = cfg.get("train", {})
@@ -166,9 +172,10 @@ def main() -> int:
 
     tr_ds, va_ds = _make_ds(train_files), (_make_ds(val_files) if val_files else None)
     tr_loader = DataLoader(tr_ds, batch_size=batch_size, shuffle=True, num_workers=args.num_workers,
-                           drop_last=False)
+                           collate_fn=_collate, drop_last=False)
     va_loader = (
-        DataLoader(va_ds, batch_size=batch_size, shuffle=False, num_workers=args.num_workers)
+        DataLoader(va_ds, batch_size=batch_size, shuffle=False, num_workers=args.num_workers,
+                   collate_fn=_collate)
         if va_ds else None
     )
 

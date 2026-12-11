@@ -72,8 +72,8 @@
 | 4.1 问题提出与 Blender 集成目标 | ✅ | `CacheFormer_Blender集成工程计划.md` §0–§1 | 成文；为什么是 Blender 而不是 UE/WebGL |
 | 4.2 Blender 场景桥接层 | ◐ | `blender_bridge/scene_exporter.py`、`material_map.py`（已实现并用 cbox 验证：RF 渲染 PSNR 61 dB） | 4.2.1 场景导出（.blend → tensor）✅；4.2.2 坐标系对齐 ✅（c2w 差 7.55e-8）；4.2.3 材质映射 ✅（13 通道，颜色空间已修） |
 | 4.3 Direct 跟帧与 GBuffer 导出 | ◐ | `gbuffer_exporter.py`、`compositor.py`、`async_runner.py` | 4.3.1 Eevee GBuffer ✅（6 pass + 2 派生）；4.3.2 合成 ✅（线性空间 `D+α⊙I`）；4.3.3 tonemap ✅（Reinhard/sRGB）；4.3.4 异步与面板 ✅（内核 + N-panel，逐帧回贴未做） |
-| 4.4 SACF（空间自适应置信度场） | ◐ | `hybrid/sacf.py`、`sacf_data.py`、`tools/sacf_*.py` | 4.4.1 问题（baseline 要改成"启发式 α"而非全局标量）；4.4.2 网络（476K 参数，已实现）；4.4.3 监督（四项损失，已实现）→ **待训练与实测** |
-| 4.5 光流遮挡感知 Warp | ◐ | I3a 已实现：`c1/depth_warp.py` + `warp_mode`；I3b 骨架 `flow_warp.py` | 4.5.1 问题（根因是解析平面深度导致遮挡判据被关掉）；4.5.2 方法（真实深度 + 前后向一致性 + push-pull）；学习光流待训练 |
+| 4.4 SACF（空间自适应置信度场） | ✅ | `hybrid/sacf.py`、`tools/sacf_train.py` | 已接入跳过帧，完成启发式、训练和留出场景对照。见 [实测记录](docs/SACF与光流复用实测.md) |
+| 4.5 光流遮挡感知 Warp | ✅ | `c1/flow_warp.py`、`tools/flow_train.py` | 已实现双向遮挡检测、FlowNet 训练和端到端对照。留出场景 EPE 高于粗深度解析光流，见 [实测记录](docs/SACF与光流复用实测.md) |
 | 4.6 Unity 扩展性讨论 | ✗ | 无 | ONNX 导出脚本（`tools/export_vd_onnx.py`）+ 设计文档 + 一页共性问题表 |
 | 4.7 实验 | ✗ | 仅设计文档 `docs/集成评测方案_无插件版.md` | 插件落地后按协议执行；现阶段可用 phase_breakdown 估算 |
 | 4.8 本章小结 | ✗ | — | 写 |

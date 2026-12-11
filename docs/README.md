@@ -58,6 +58,7 @@ RF 一锅端（D+I 缠死）
 | [`talk_script_pipeline.md`](./talk_script_pipeline.md) | **讲解稿**：语义分离主线（口述/答辩） | 分享、答辩、带人 |
 | [`C1_residual_indirect_head.md`](./C1_residual_indirect_head.md) | 残差头原理、训练、语义合同 | 训头 / DI–II 分离 |
 | [`layered_indirect_three_layer.md`](./layered_indirect_three_layer.md) | 分离后的调度/warp 与 vs CF/RF 实测 | 改跳过帧 / 跑基准 |
+| [SACF 与光流复用实测](./SACF与光流复用实测.md) | 双向遮挡判据、FlowNet 与 SACF 的训练及留出场景对照 | 复现跳过帧质量实验 |
 | [`engine_domain_perf_directions.md`](./engine_domain_perf_directions.md) | 进引擎时的调度 / 缓存失效 / 预算 | 产品化与帧率目标 |
 
 ### 1.2 架构与背景（方案来源）

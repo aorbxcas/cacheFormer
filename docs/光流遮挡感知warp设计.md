@@ -30,9 +30,9 @@ else:
 | 级别 | 内容 | 是否需要训练 | 代码 |
 |---|---|---|---|
 | **I3a** | 真实深度前向溅射 → 前后向一致性 → push-pull 填洞 → 空洞率触发刷新 | 否 | `depth_warp.py` |
-| **I3b** | 网络估计 dense flow → 前后向一致性 → 遮挡感知填充 | 是（权重待补） | `flow_warp.py` |
+| **I3b** | FlowNet 细化解析光流 → 前后向一致性 → 遮挡感知填充 | 是 | `flow_warp.py` |
 
-**当前可交付的定量结论只到 I3a**：I3b 的网络与训练接口已就位，但仓库没有权重；`flow` 模式默认走"解析光流"（`flow_from_geometry`），即用同一几何但换成光流接口搬图——它用于验证接口与消融，不构成"学习光流的收益"。
+`flow` 模式默认走解析光流，提供 `flow_checkpoint` 可启用训练后的 FlowNet。权重、配置和留出场景评测见 [SACF 与光流复用实测](SACF与光流复用实测.md)。
 
 ## 3. I3a 的三个组件
 
@@ -102,13 +102,11 @@ python tools/benchmark_warp_modes.py --h5_file tmp/c1_scenes/cbox.h5 \
 
 ## 7. 已知局限
 
-- `flow` 模式目前是"解析光流"，**不能**在论文里声称"学习光流有效"；
+- 当前 FlowNet 在留出场景上的 EPE 高于粗深度解析光流；
 - 遮挡判据依赖深度质量：`direct_mode=stub` 时深度来自 `depth_only` 渲染，薄几何处会有噪；
 - push-pull 在超大洞（>50%）会糊，此时应直接触发刷新（阈值已接）；
 - 没有做时序累积（这是 L1 历史缓冲的事，不在 4.5 范围）。
 
 ## 8. 待补
 
-- I3b 训练脚本与权重（1 周）；
-- 与 SACF 的联合消融：`warp_mode × alpha_mode` 的 3×3 表格（4.7 节需要）；
 - Blender 端 motion pass 接入（依赖被排除的 3.5）。
