@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "cacheformer_gi_bridge"
+name = "CacheFormer GI Bridge"
+version = "0.1.0"
+tagline = "Direct-follow + async indirect GI bridge for RenderFormer"
+maintainer = "CacheFormer"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
+
+[permissions]
+files = "Export scene tensors and GBuffer to disk; read model weights"
+network = "None"
+
+[build]
+paths_exclude_pattern = ["__pycache__/*", "*.pyc"]
