@@ -175,3 +175,8 @@ data/c1/**
 
 out/
 
+# local experiment artifacts (added 2026-12)
+.preview/
+.tmp_pptx/
+.tmp_pptx.zip
+/cacheformer/
