@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "note": "SACF 训练配置（对应论文 4.4 与 docs/SACF设计.md）",
+  "net": {
+    "base": 24,
+    "in_channels": 11
+  },
+  "loss": {
+    "w_main": 1.0,
+    "w_conf": 0.5,
+    "w_sup": 0.5,
+    "w_smooth": 0.05,
+    "w_edge": 0.05,
+    "conf_tau": 2.0
+  },
+  "train": {
+    "epochs": 40,
+    "batch_size": 4,
+    "lr": 0.0003,
+    "val_ratio": 0.2
+  }
+}

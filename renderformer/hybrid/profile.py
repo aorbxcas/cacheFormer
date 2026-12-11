@@ -28,6 +28,13 @@ class HybridProfile:
     })
     use_physics_correct: bool = True
     fixed_alpha: Optional[float] = None
+    # ---- α 置信度场（论文 4.4）----
+    # global | heuristic | sacf
+    alpha_mode: str = "heuristic"
+    sacf_checkpoint: str = ""
+    alpha_temporal_beta: float = 0.0
+    # 无 GBuffer 时用深度反推法线/运动（当前默认），有 GBuffer 时应置为 False 并传真实 pass
+    depth_derived_features: bool = True
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "HybridProfile":
@@ -48,6 +55,10 @@ class HybridProfile:
             confidence=dict(data.get("confidence", {})) or cls().confidence,
             use_physics_correct=bool(data.get("use_physics_correct", True)),
             fixed_alpha=data.get("fixed_alpha"),
+            alpha_mode=str(data.get("alpha_mode", "heuristic")),
+            sacf_checkpoint=str(data.get("sacf_checkpoint", "")),
+            alpha_temporal_beta=float(data.get("alpha_temporal_beta", 0.0)),
+            depth_derived_features=bool(data.get("depth_derived_features", True)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -70,6 +81,10 @@ class HybridProfile:
             "confidence": self.confidence,
             "use_physics_correct": self.use_physics_correct,
             "fixed_alpha": self.fixed_alpha,
+            "alpha_mode": self.alpha_mode,
+            "sacf_checkpoint": self.sacf_checkpoint,
+            "alpha_temporal_beta": self.alpha_temporal_beta,
+            "depth_derived_features": self.depth_derived_features,
         }
 
 

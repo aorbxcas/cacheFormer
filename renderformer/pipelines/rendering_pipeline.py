@@ -37,6 +37,9 @@ class RenderFormerRenderingPipeline:
     def to(self, device: torch.device):
         self.model.to(device)
         self.ray_generator.to(device)
+        # 返回 self 以支持链式写法（rf = Pipeline.from_pretrained(...).to(dev)）；
+        # 旧实现返回 None，会让 upstream 拿到 None 并在后续访问 .config 时崩溃。
+        return self
 
     def render(
         self,

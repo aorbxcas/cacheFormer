@@ -29,6 +29,18 @@ from renderformer.c1.reproject import (
     reproject_inverse_bilinear,
     warp_depth_forward,
 )
+from renderformer.c1.depth_warp import (
+    fill_holes as fill_warp_holes,
+    fwd_bwd_consistency,
+    hole_stats,
+    splat_depth,
+    warp_image,
+)
+from renderformer.c1.flow_warp import (
+    flow_from_geometry,
+    fwd_bwd_occlusion,
+    warp_with_flow,
+)
 from renderformer.c1.residual_head import ResidualIndirectHead, fuse_direct_indirect
 from renderformer.cache.vi_cache import ViewIndependentCache, scene_fingerprint
 
@@ -70,6 +82,12 @@ class PrunedIndirectPipeline:
         head: Optional[ResidualIndirectHead] = None,
         vi_cache: Optional[ViewIndependentCache] = None,
         auto_align_direct: bool = True,
+        warp_mode: str = "analytic",
+        z_rel_tol: float = 0.05,
+        occ_tau: float = 0.05,
+        flow_occ_tau: float = 2.0,
+        occ_fill: str = "push_pull",
+        occ_dilate_iters: int = 3,
     ):
         if direct_mode not in ("always", "refresh_only", "stub"):
             raise ValueError("direct_mode must be always|refresh_only|stub")
@@ -113,6 +131,20 @@ class PrunedIndirectPipeline:
             0, int(guard_refreshes_after_scene_change)
         )
         self._guard_left = 0
+        # ---- 重投影模式（论文 4.5）----
+        # analytic: 旧的过原点平面深度（保持可复现）
+        # depth   : 真实深度前向溅射 + 前后向一致性 + 空洞填充（I3a，无需训练）
+        # flow    : 光流（当前用解析光流；接入 FlowNet 权重后即为 I3b）
+        if warp_mode not in ("analytic", "depth", "flow"):
+            raise ValueError("warp_mode must be analytic|depth|flow")
+        self.warp_mode = warp_mode
+        self.z_rel_tol = float(z_rel_tol)
+        self.occ_tau = float(occ_tau)
+        self.flow_occ_tau = float(flow_occ_tau)
+        if occ_fill not in ("none", "dilate", "push_pull"):
+            raise ValueError("occ_fill must be none|dilate|push_pull")
+        self.occ_fill = occ_fill
+        self.occ_dilate_iters = max(0, int(occ_dilate_iters))
         from renderformer.hybrid.runtime_direct.factory import (
             create_runtime_direct_renderer,
             nvdiffrast_available,
@@ -388,6 +420,118 @@ class PrunedIndirectPipeline:
         meta["direct_resolution"] = self._scaled_res(resolution, self.direct_res_scale)
         return hdr_d, depth, hdr_n
 
+    @torch.no_grad()
+    def _skip_reproject_geometry(
+        self,
+        c2w: torch.Tensor,
+        fov: torch.Tensor,
+        meta: Dict[str, Any],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        """I3a / I3b 路径：真实深度（或光流）+ 遮挡判据 + 空洞填充。
+
+        与 `_skip_reproject` 的区别：
+          - 深度来自真实深度缓冲的溅射，而不是过原点平面；
+          - 恢复被 `z_tol=-1` 关掉的深度一致性判据；
+          - 遮挡/空洞区用 push-pull（或膨胀）填充，而不是放任撕裂；
+          - 空洞比例超阈值时返回 need_retry，交给 L3 强制刷新。
+        """
+        assert self._fused_buffer is not None and self._depth_buffer is not None
+        t0 = time.perf_counter()
+        b, n, h, w, _ = self._fused_buffer.shape
+
+        occ = None
+        valid = None
+        if self.warp_mode == "flow":
+            flow, flow_valid = flow_from_geometry(
+                self._depth_buffer, self._c2w_buffer, self._fov_buffer, c2w, fov
+            )
+            # 反向光流：目标帧像素 → 缓冲帧位置（dst 是缓冲帧，故用缓冲深度）
+            flow_bwd, _ = flow_from_geometry(
+                self._depth_buffer, c2w, fov, self._c2w_buffer, self._fov_buffer
+            )
+            fused, valid = warp_with_flow(self._fused_buffer, flow)
+            indirect, _ = warp_with_flow(self._i_buffer, flow)
+            hdr_d, _ = warp_with_flow(self._d_buffer, flow)
+            occ, _ratio = fwd_bwd_occlusion(flow, flow_bwd, tau=self.flow_occ_tau)
+            valid = valid * flow_valid
+            meta["flow_mode"] = "geometry"
+        else:
+            depth_dst, hit = splat_depth(
+                self._depth_buffer, self._c2w_buffer, self._fov_buffer, c2w, fov
+            )
+            # 前向溅射在稀疏采样处必然留洞；直接用它当目标深度会让有效像素比例过低，
+            # 从而把每一帧都误判成"洞太大→刷新"。这里先 push-pull 补全深度（只补几何，
+            # 不伪造颜色），再用补全后的深度做逆向采样，遮挡由一致性判据单独给出。
+            hit_ratio = float(hit.mean())
+            # 遮挡判据只在**有真实深度命中**的像素上生效；未命中的区域属于"采样稀疏"，
+            # 由深度 push-pull + 颜色补全处理（记入 depth_fill_ratio），不应算作遮挡，
+            # 否则每个跳过帧都会被误判成"洞太大 → 强制刷新"。
+            occ_raw, _ratio = fwd_bwd_consistency(
+                depth_dst,
+                self._depth_buffer,
+                self._c2w_buffer,
+                self._fov_buffer,
+                c2w,
+                fov,
+                tau=self.occ_tau,
+            )
+            occ = occ_raw * hit
+            if hit_ratio < 0.999:
+                depth_dst = fill_warp_holes(depth_dst, hit, method="push_pull")
+            fused, valid = warp_image(
+                self._fused_buffer,
+                depth_dst,
+                self._depth_buffer,
+                self._c2w_buffer,
+                self._fov_buffer,
+                c2w,
+                fov,
+            )
+            indirect, _ = warp_image(
+                self._i_buffer,
+                depth_dst,
+                self._depth_buffer,
+                self._c2w_buffer,
+                self._fov_buffer,
+                c2w,
+                fov,
+            )
+            hdr_d, _ = warp_image(
+                self._d_buffer,
+                depth_dst,
+                self._depth_buffer,
+                self._c2w_buffer,
+                self._fov_buffer,
+                c2w,
+                fov,
+            )
+            meta["depth_fill_ratio"] = 1.0 - hit_ratio
+
+        keep = (valid * (1.0 - occ)).clamp(0.0, 1.0)
+        stats = hole_stats(keep)
+        occ_ratio = float(occ.flatten(1).mean(dim=1).mean()) if occ is not None else 0.0
+
+        indirect = fill_warp_holes(indirect, keep, method=self.occ_fill, iters=self.occ_dilate_iters)
+        if self.direct_mode == "stub":
+            hdr_d = torch.zeros_like(indirect)
+            fused = indirect
+        else:
+            hdr_d = fill_warp_holes(hdr_d, valid, method=self.occ_fill, iters=self.occ_dilate_iters)
+            fused = hdr_d + indirect
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        meta["reproject_ms"] = (time.perf_counter() - t0) * 1000.0
+        meta["warp_mode"] = self.warp_mode
+        meta["occ_ratio"] = occ_ratio
+        meta["hole_ratio"] = float(stats.get("hole_ratio", 0.0))
+        meta["fill_method"] = self.occ_fill
+        meta["reproject_mode"] = self.reproject_mode
+        self.stats["reprojects"] += 1
+        need_retry = meta["hole_ratio"] > self.max_hole_ratio
+        return fused, hdr_d, indirect, need_retry
+
+    @torch.no_grad()
     def _skip_reproject(
         self,
         c2w: torch.Tensor,
@@ -395,6 +539,8 @@ class PrunedIndirectPipeline:
         meta: Dict[str, Any],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
         """返回 fused, direct, indirect, need_refresh_retry。"""
+        if self.warp_mode in ("depth", "flow"):
+            return self._skip_reproject_geometry(c2w, fov, meta)
         assert self._fused_buffer is not None
         assert self._depth_buffer is not None
         assert self._c2w_buffer is not None

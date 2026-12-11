@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import torch
 
 from renderformer.hybrid.align import HdrAligner
-from renderformer.hybrid.confidence import ConfidenceMap, ConfidenceWeights
+from renderformer.hybrid.confidence import ConfidenceMap, ConfidenceWeights, make_confidence
 from renderformer.hybrid.context import HybridRenderContext
 from renderformer.hybrid.decompose import DirectIndirectDecomposer
 from renderformer.hybrid.physics import physics_correct
@@ -41,15 +41,25 @@ class HybridFusionPipeline:
         )
         self.aligner = HdrAligner(profile.direct_scale_s, profile.direct_bias_b)
         w = profile.confidence
-        self.confidence = ConfidenceMap(
-            ConfidenceWeights(
+        # α 实现：global / heuristic / sacf（见 hybrid/confidence.py 的 make_confidence）
+        self.confidence = make_confidence(
+            profile.alpha_mode,
+            alpha=float(profile.fixed_alpha if profile.fixed_alpha is not None else 1.0),
+            weights=ConfidenceWeights(
                 w0=float(w.get("w0", 2.0)),
                 w1=float(w.get("w1", 4.0)),
                 w2=float(w.get("w2", 1.0)),
                 w3=float(w.get("w3", 2.0)),
                 w4=float(w.get("w4", 0.0)),
-            )
+            ),
+            checkpoint=profile.sacf_checkpoint or None,
+            temporal_beta=float(profile.alpha_temporal_beta),
         )
+        self.alpha_mode = str(profile.alpha_mode)
+        self._prev_alpha = None
+        self._last_depth = None
+        self._last_c2w = None
+        self._last_fov = None
         self.decomposer = DirectIndirectDecomposer()
 
     @classmethod
@@ -85,6 +95,9 @@ class HybridFusionPipeline:
         auto_align: bool = False,
         use_physics_correct: Optional[bool] = None,
         parallel_direct: bool = False,
+        normal: Optional[torch.Tensor] = None,
+        motion: Optional[torch.Tensor] = None,
+        i_warp: Optional[torch.Tensor] = None,
     ) -> HybridRenderContext:
         SceneLightSync.validate_shared_inputs(triangles, c2w, fov, resolution)
         use_physics = (
@@ -151,13 +164,48 @@ class HybridFusionPipeline:
 
         indirect, _ = self.decomposer.decompose(hdr_neural, hdr_direct)
 
+        info: Dict[str, Any] = {}
         if self.profile.fixed_alpha is not None:
             alpha = torch.full_like(indirect, float(self.profile.fixed_alpha))
             violations = {}
+            meta["alpha_mode"] = "fixed"
         else:
-            alpha, violations = self.confidence.compute(hdr_neural, hdr_direct, depth)
+            features = None
+            if self.alpha_mode == "sacf" and i_warp is not None:
+                # 无 Blender GBuffer 时用深度反推法线与运动矢量（见 sacf_data 的说明）
+                from renderformer.hybrid.sacf_data import (
+                    motion_from_depth,
+                    normals_from_depth,
+                    pack_features,
+                )
+
+                nrm = normal
+                if nrm is None:
+                    nrm = normals_from_depth(depth, fov)
+                mov = motion
+                if mov is None and self._last_depth is not None and self._last_c2w is not None:
+                    mov, _valid = motion_from_depth(
+                        depth, self._last_c2w, self._last_fov, c2w, fov
+                    )
+                if mov is None:
+                    mov = torch.zeros_like(i_warp[..., :2])
+                features = pack_features(depth, nrm, mov, i_warp)
+            alpha, violations = self.confidence.compute(
+                hdr_neural, hdr_direct, depth, self._prev_alpha, features=features
+            )
+            info = dict(violations)
+            meta["alpha_mode"] = self.alpha_mode
+            if "features_partial" in info:
+                meta["alpha_features_partial"] = info.get("features_partial")
+
+        self._prev_alpha = alpha.detach()
+        self._last_depth = depth.detach()
+        self._last_c2w = c2w.detach()
+        self._last_fov = fov.detach()
 
         hdr_fused = self.decomposer.fuse(hdr_direct, indirect, alpha)
+        meta["alpha_mean"] = float(alpha.mean())
+        meta["alpha_std"] = float(alpha.std()) if alpha.numel() > 1 else 0.0
 
         if use_physics:
             hdr_fused, phys_viol = physics_correct(hdr_fused)
