@@ -1,0 +1,405 @@
+% ICASSP 2027 投稿检查用中文对照稿（结构与英文投稿版一致）
+% 编译：XeLaTeX；正式投稿请用 cacheformer_icassp.tex
+% !TeX program = xelatex
+\documentclass{article}
+\usepackage{spconf}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{placeins}
+\usepackage{microtype}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\usepackage{hyperref}
+\hypersetup{colorlinks=false,hidelinks=true}
+\graphicspath{{figures/}}
+\emergencystretch=1.5em
+\tolerance=1500
+
+\setmainfont{TeX Gyre Termes}
+\setCJKmainfont{FandolSong-Regular.otf}[
+  BoldFont=FandolHei-Regular.otf,
+  ItalicFont=FandolKai-Regular.otf]
+\setCJKsansfont{FandolHei-Regular.otf}
+\renewcommand{\uppercase}[1]{#1}
+
+\title{CacheFormer：面向 RenderFormer 的语义直接–间接分离与时域复用}
+\name{张磊，卢婷，石秀金，常珊}
+\address{东华大学信息与智能科学学院，上海}
+% 不用 \thanks / 版权脚注，避免首页左下角出现文字
+
+\begin{document}
+\ninept
+\maketitle
+
+\begin{abstract}
+交互式全局光照（GI）代价高昂，但许多管线会每帧更新直接光、并对更平滑的间接光做缓存。
+RenderFormer 能从三角 token 预测含 GI 的全图 HDR，却把直接与间接纠缠在同一输出中，且视图无关（VI）特征依赖全局注意力，导致三角级复用失效、直接光无法独立跟相机。
+本文提出 CacheFormer：在不重训官方 RenderFormer 权重的前提下，暴露软件合同 $L=D+\alpha I$，并实现整场景 VI 指纹缓存、带运行时直接的 Hybrid 合成、可选残差间接头，以及分层 L1--L3 时域栈（自适应刷新、逆双线性重投影、可选廉价修正）。
+在 GTX~1660~SUPER、RenderFormer Large、$256^{2}$ 设置下，Cornell 盒动态相对仅 VI 缓存基线加速 $1.15$--$1.76\times$ 且 mean absL1~$<0.08$；静止相机材质动画相对完整 RenderFormer 约 $3\times$。
+大运动失败暴露的是 warp 几何边界，而非否定 DI 分治。
+\end{abstract}
+
+\begin{keywords}
+神经全局光照, 混合渲染, 时域复用, Transformer, RenderFormer
+\end{keywords}
+
+\section{引言}
+\label{sec:intro}
+渲染方程将出射辐射分解为自发光与半球入射的 BRDF 加权积分~\cite{kajiya1986,pharr2023pbrt}：
+\begin{equation}
+L(\mathbf{x},\omega_o)=L_e+\int_{\Omega}f_r L_i(\mathbf{x},\omega_i)\,|\cos\theta_i|\,d\omega_i.
+\label{eq:re}
+\end{equation}
+交互系统反复利用实用分解 $L=L_{\mathrm{direct}}+L_{\mathrm{indirect}}$：直接光（含硬阴影）对视角与遮挡敏感，宜每帧更新；间接光变化更平滑，适合缓存、降频或学习近似~\cite{ritschel2012,mueller2021nrc,bitterli2020,akenine2018rtr}。
+神经辐射缓存（NRC）~\cite{mueller2021nrc}、探针/DDGI~\cite{majercik2019ddgi}、体素锥追踪~\cite{crassin2011} 以不同间接表示落实该合同。
+
+RenderFormer（RF）~\cite{zeng2025renderformer} 将三角属性 token 化，经视图无关 Transformer（VI）与视图相关解码（VD）预测含 GI 的 HDR，无需逐场景微调~\cite{vaswani2017}。
+两点阻碍交互复用：（i）VI 自注意力使单三角依赖全局上下文，三角哈希缓存几乎不命中；（ii）输出是纠缠全图 $N$，跳过 RF 会把硬阴影与间接一并冻结。
+若复用整帧 $N_{t-k}$，硬阴影滞后；若从不跳过，则没有可摊销 Transformer 的复用对象。
+
+按 RF 规模重训“几何–光照分离”网络往往不可承受，较弱的间接支路也可能丢掉网格光传输先验~\cite{mildenhall2020nerf,kerbl2023gs}。
+我们冻结官方 RF 权重，改写\emph{管线合同}，再叠加缓存与时域复用。
+形式化地，动态跟手需要两类操作：\emph{Reuse}（间接缓冲仍可接受时跳过昂贵 RF）与 \emph{Replace$_D$}（用廉价运行时路径更新直接）。
+仅暴露 $N$ 时，Reuse 会冻结直接并与 Replace$_D$ 冲突；$L=D+\alpha I$ 使二者可并存。
+加速比因此成为合同成立的证据，而不是合同的替代品。
+
+\textbf{贡献：}
+（1）将动态 GI 跟手性形式化为“复用 / 低成本替换”，并提出使能合同 $L=D+\alpha I$；
+（2）在 RF 上落地 VI 指纹缓存、Hybrid 合成、残差间接头（C1）与 L1--L3 调度，并给出明确模块边界；
+（3）在消费级 GPU 上报告速度–质量结果，含通过闸门、多场景材质动态与大运动失败案例。
+
+\section{相关工作}
+\label{sec:related}
+经典与实时 GI 涵盖路径追踪、多光源、LPV/VCT、探针与蓄水池重采样等~\cite{ritschel2012,bitterli2020,crassin2011,majercik2019ddgi,akenine2018rtr}。
+这些系统早已按光分量差异化更新频率——本文只是把该原则显式写成冻结神经渲染器上的软件接口。
+
+神经渲染包括 NeRF 类场与 3D 高斯溅射~\cite{mildenhall2020nerf,kerbl2023gs}。
+NRC 是概念上最近的邻居：经典直接 + 学习间接缓存~\cite{mueller2021nrc}。
+RF 则提供离线训练的网格原生 Transformer 先验~\cite{zeng2025renderformer}；我们的工作是合同改写与调度，而非重训该先验。
+
+反向重投影、TAA、SVGF 等用历史帧换算力~\cite{nehab2007,schied2017svgf}。
+DI 分离之后，我们 warp 的是\emph{间接}（或以 RF 为锚点的）缓冲，而非纠缠全外观，误差模式与验收标准随之改变。
+NRC 一类混合缓存启发我们将 $\alpha$ 作为信任旋钮，且不得变成 skip 开关~\cite{mueller2021nrc}。
+
+\section{方法}
+\label{sec:method}
+图~\ref{fig:overview} 给出系统总览；表~\ref{tab:roles} 总结职责边界。
+四条不变量：冻结 $\Theta_{\mathrm{frozen}}$；语义模块（$D$、$\alpha$、C1）从不决定 skip；跳过逻辑只看可观测量（空缓冲、指纹、转角、跳过预算、空洞比）；vs-CF 对照使用全分辨率 RF 质量锚点。
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig_pipeline.png}
+\caption{CacheFormer 管线（Prior / Contract / Reuse）。命中旁路上穿 Prior 行；refresh 重跑 Prior 写入缓冲。}
+\label{fig:overview}
+\end{figure*}
+
+
+
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\caption{模块职责（负责 / 不负责）。}
+\label{tab:roles}
+\begin{tabular}{lll}
+\toprule
+模块 & 负责 & 不负责 \\
+\midrule
+运行时 $D$ & 直接、硬阴影 & 决定是否 skip RF \\
+$\alpha$ & 间接信任度 & 决定是否 skip RF \\
+C1 头 & 可学习残差 $I$ & 单独充当加速器 \\
+L3 & 何时刷新 RF/$I$ & 改写 GI 物理含义 \\
+L1 warp & 跟视图复用 & 新算神经 $I$ \\
+L2 & 可选门控/混合 & 默认质量锁定路径 \\
+VI 缓存 & 场景静时省 VI & 替代 VD；三角级 LRU \\
+\bottomrule
+\end{tabular}
+\end{table}
+\FloatBarrier
+
+\noindent\textbf{冻结 RF 前向。}
+对三角/纹理/法线张量 $T$ 与相机 $C$，
+\begin{equation}
+N=\mathrm{VD}\big(\mathrm{VI}(T;\Theta_{\mathrm{frozen}}),C\big).
+\label{eq:rf}
+\end{equation}
+几何/材质不变、仅相机运动时，VI 特征可复用；相机变化仍需 VD。
+
+\noindent\textbf{语义合同与 Hybrid 合成。}
+运行时直接 $D$（光栅 + 阴影~\cite{williams1978,laine2020nvdiffrast}）与置信度 $\alpha\in[0,1]$ 定义为
+\begin{equation}
+I=\max(N-D,0),\qquad L=D+\alpha I.
+\label{eq:hybrid}
+\end{equation}
+产品向复用写作
+\begin{equation}
+L_t=D_t+\alpha\,\mathcal{W}(I_{t-k}),
+\label{eq:reuse}
+\end{equation}
+即直接每帧更新，间接可陈旧并经重投影~\cite{nehab2007,schied2017svgf}。
+$\alpha\!\to\!1$ 更信任神经间接；$\alpha\!\to\!0$ 退化为经典直接，便于调试或极端动态。
+不变量：$\alpha$ 与 $D$ 只影响合成，从不决定是否 skip。
+$\max(\cdot,0)$ 在 $N$ 与 $D$ 不一致时保持残差非负；该分解是可调度合同，而非路径积分恒等式。
+质量锁定实验故意关闭 Direct-follow，使 absL1 度量调度/warp 误差，而非着色器配方差。
+
+\noindent\textbf{VI 指纹缓存。}
+batch size~1 时对不含相机的输入哈希
+\begin{equation}
+k=\mathrm{SHA256}(T_{\mathrm{tri}},T_{\mathrm{tex}},T_{\mathrm{n}},M).
+\label{eq:fp}
+\end{equation}
+命中则跳过 VI、只跑 VD；VI 特征写入 LRU（可存 CPU，命中后再迁移）。
+纹理通道须与模型预处理一致（含对数辐射编码），以免误命中。
+全局注意力下三角级 LRU 无效；本缓存粒度为整场景，面向“相机动、场景静”的编辑器漫游。
+batch size $>1$ 时旁路缓存，避免跨样本指纹混淆。
+仅有 VI 缓存无法回答“跳过 VD 后硬阴影为何仍正确”：它仍每帧跑 VD 得到纠缠的 $N$。
+Layered 能跳过 VD，是因为合同允许 $I$ 陈旧（产品路径），或在对照路径上以 RF 锚点隔离误差。
+
+\noindent\textbf{残差间接头（C1）。}
+Hybrid 仍是事后从 $N$ 抽出 $I$。
+浅层残差 CNN~\cite{he2016resnet} 由 $(D,N,\mathrm{depth})$ 预测 $\Delta$，使
+\begin{equation}
+I_{\mathrm{pred}}=\mathrm{ReLU}\big(\mathrm{ReLU}(N-D)+\Delta\big),
+\label{eq:c1}
+\end{equation}
+监督目标 $I^{\star}=\max(L_{\mathrm{GT}}-D,0)$，可含感知项~\cite{zhang2018lpips,wang2004ssim}。
+仅训练小头，RF 冻结。
+可选跳过帧混合
+\begin{equation}
+I'=(1-\beta)I_{\mathrm{warp}}+\beta I_{\mathrm{head}}
+\label{eq:mix}
+\end{equation}
+在质量锁定中取 $\beta=0$。
+C1 提升间接可学性，并为未来专用间接支路铺路；本身并不直接减少 Transformer 调用。
+冷启动可用场景 H5 批量渲染、以 RF 为伪真值构造数据，再逐步引入路径追踪监督。
+
+\noindent\textbf{分层 L1--L3。}
+图~\ref{fig:l3} 示意刷新决策。
+\textbf{L3} 决定是否刷新 RF。
+记距上次刷新帧数为 $n$，相对转角为 $\Delta\theta$。
+硬刷新触发于缓冲为空、指纹变化，或
+\begin{equation}
+(\Delta\theta\geq\theta_{\mathrm{hard}})\ \mathrm{or}\ (n_{\mathrm{skip}}\geq N_{\max}).
+\label{eq:hard}
+\end{equation}
+软区间刷新要求 $(n\geq R)\land(\Delta\theta\geq\theta_{\mathrm{soft}})$；否则 \emph{defer}，在小运动下继续 warp。
+日志记录刷新原因（\texttt{empty}, \texttt{fingerprint}, \texttt{hard-rot}, \texttt{max-skip}, \texttt{soft-interval}）以便复盘。
+起步参数示例：$R{=}3$，$\theta_{\mathrm{hard}}{\approx}25^{\circ}$，$\theta_{\mathrm{soft}}{\approx}20^{\circ}$，$N_{\max}\!\ge\!R$。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  >=Latex,
+  every node/.style={align=center},
+  box/.style={draw,rounded corners=1.5pt,inner sep=3pt,
+              minimum width=2.45cm,minimum height=0.7cm},
+  dec/.style={draw,diamond,aspect=2.35,inner sep=1.5pt,
+              fill=orange!16,draw=orange!70!black},
+  arr/.style={->,thick,shorten >=0.5pt,shorten <=0.5pt},
+  lab/.style={font=\tiny,inner sep=1pt}
+]
+% vertical spine (equal gaps)
+\node[box,fill=gray!12] (s) at (0,0) {New frame\\$k$, $\Delta\theta$, $n$};
+\node[dec] (e)    at (0,-1.45) {empty / fp\\change?};
+\node[dec] (h)    at (0,-2.95) {hard rot /\\max skip?};
+\node[dec] (soft) at (0,-4.45) {soft\\interval?};
+\node[box,fill=orange!22,draw=orange!70!black] (wp) at (0,-5.85)
+  {Skip: L1 (+L2)};
+% Refresh aligned to middle diamond center
+\node[box,fill=green!18,draw=green!50!black,minimum height=1.05cm]
+  (rf) at (3.65,-2.95) {Refresh RF\\write buffer};
+
+\draw[arr] (s)--(e);
+\draw[arr] (e)--node[lab,left=1.5pt]{no}(h);
+\draw[arr] (h)--node[lab,left=1.5pt]{no}(soft);
+\draw[arr] (soft)--node[lab,left=1.5pt]{no}(wp);
+
+% yes stubs + single vertical bus + one arrow into Refresh
+\coordinate (yt) at (1.55,-1.45);
+\coordinate (ym) at (1.55,-2.95);
+\coordinate (yb) at (1.55,-4.45);
+\draw[-,thick] (e.east)--node[lab,above=0.8pt]{yes}(yt);
+\draw[-,thick] (h.east)--node[lab,above=0.8pt]{yes}(ym);
+\draw[-,thick] (soft.east)--node[lab,above=0.8pt]{yes}(yb);
+\draw[-,thick] (yt)--(yb);
+\draw[arr] (ym)--(rf.west);
+
+\node[font=\tiny,text=black!55,anchor=north]
+  at (0.9,-6.35)
+  {Left: no-chain to warp \textperiodcentered\ Right: yes-bus merges into Refresh};
+\end{tikzpicture}
+\caption{L3 刷新策略。左：否链到 warp；右：是总线汇入 Refresh。}
+\label{fig:l3}
+\end{figure}
+
+
+
+
+\textbf{L1} 用上一帧深度 $z$ 对缓冲 fused/$I$ 做逆双线性重投影：
+\begin{equation}
+\mathbf{X}=C_{\mathrm{prev}}^{-1}(u,v,z),\qquad (u',v')=\pi(C_{\mathrm{now}}\mathbf{X}).
+\label{eq:warp}
+\end{equation}
+越界/遮挡空洞需填充（邻域扩散 / 小半径盒滤波）；空洞比过高则强制刷新。
+默认可采用解析平面深度作为最小可行方案；大运动会打破该假设（第~\ref{sec:exp}~节）。
+与 SVGF~\cite{schied2017svgf} 不同，L1 不对蒙特卡洛噪声去噪——RF 输出是确定性网络预测——任务是把陈旧间接做几何搬运。
+
+\textbf{L2} 可选地施加照明门
+\begin{equation}
+I\leftarrow I\cdot\mathrm{clamp}\!\left(\frac{\ell(D_{\mathrm{now}})}{\ell(D_{\mathrm{warp}})},a,b\right),
+\label{eq:l2}
+\end{equation}
+灵感来自 NRC 的脏区提示~\cite{mueller2021nrc}；对照实验默认强度为 0。
+
+\noindent\textbf{端到端帧循环。}
+每帧：（1）读取相机/场景张量并计算 $k$、$\Delta\theta$；（2）执行 L3；（3）若 refresh：跑 RF（VI 可命中），写入 fused/$I$/depth/外参；（4）若 skip：L1，可选 L2；（5）按质量锚点输出 hybrid $D{+}\alpha I$ 或 RF 锚点 warp HDR。
+
+\noindent\textbf{复杂度示意。}
+记完整 RF、仅 VD、warp 耗时为 $T_{\mathrm{full}}$、$T_{\mathrm{vd}}$、$T_{\mathrm{w}}$，且 $T_{\mathrm{w}}\!\ll\!T_{\mathrm{vd}}\!\ll\!T_{\mathrm{full}}$。
+平均每 $R$ 帧刷新且 VI 命中率高时，CF 成本 $\approx T_{\mathrm{vd}}$，Layered $\approx(1/R)T_{\mathrm{vd}}+(1-1/R)T_{\mathrm{w}}$，故相对 CF 加速在 $T_{\mathrm{w}}/T_{\mathrm{vd}}\!\to\!0$ 时趋于 $R$。
+相对静止场景上的完整 RF，总加速可接近 $R\cdot(T_{\mathrm{full}}/T_{\mathrm{vd}})$，与表~\ref{tab:static} 约 $3\times$ 同量级。
+材质动画使指纹失效、提高刷新率，与表~\ref{tab:cbox} 中 $1.15$--$1.22\times$ 区间一致。
+
+\noindent\textbf{与重训 / 纯缓存路线对比。}
+重训分离大模型要么接近再造 RF 的数据与算力，要么在间接支路过弱时损失网格传输一致性~\cite{zeng2025renderformer}。
+纯 VI 缓存利于仅相机运动，但仍每帧跑 VD；不做 DI 分离就跳过 VD 会冻结直接光。
+CacheFormer 保留冻结先验，并增加使 VI 复用与 VD 跳过都有定义的合同层。
+
+\section{实验}
+\label{sec:exp}
+\noindent\textbf{设置。}
+NVIDIA GTX~1660~SUPER；RenderFormer Large；$256\times256$ HDR；PyTorch~\cite{paszke2019pytorch}。
+基线：完整 RF（每帧 VI+VD）；CacheFormer（CF：VI 指纹缓存 + 每帧 VD）；Layered L1--L3（本文，启用 VI 缓存）。
+闸门：$\mathrm{speedup}=t_{\mathrm{CF}}/t_{\mathrm{L123}}>1$，且
+\begin{equation}
+\mathrm{absL1}=\frac{1}{|\Omega|}\sum_{p\in\Omega}\big|L_p^{\mathrm{L123}}-L_p^{\mathrm{CF}}\big|<0.08
+\label{eq:absl1}
+\end{equation}
+在全分辨率、RF 质量锚点下测量（warp RF HDR；关闭 Direct-follow；关闭 L2/C1 mix）。
+同时报告 PSNR 作参考~\cite{wang2004ssim}。
+动态覆盖 orbit、FOV、roughness/specular/irradiance orbit、快速 roughness 与 combined。
+计时在同一进程内相对比较，以降低热状态与驱动波动。
+刷新帧误差应接近 0；残差主要集中在跳过帧。
+
+\noindent\textbf{RQ1：Cornell 动态 vs.\ CF。}
+表~\ref{tab:cbox} 七项全部 PASS。
+相机主导约 $1.76\times$，absL1 $0.012$--$0.018$（PSNR ${\approx}41$--$42\,\mathrm{dB}$）；
+材质/光照主导 $1.15$--$1.22\times$ 且 absL1 更小（roughness\_fast 的 PSNR 达 $61.7\,\mathrm{dB}$），与指纹失效导致更高刷新率一致。
+combined 仍通过（$1.20\times$，absL1~$0.0205$），说明距闸门仍有余量。
+更高加速往往伴随略低 PSNR，双指标需一起读。
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\caption{Cornell 盒动态相对 CacheFormer（质量锁定）。}
+\label{tab:cbox}
+\begin{tabular}{lcccc}
+\toprule
+用例 & CF\,ms & L123\,ms & 加速 & absL1 \\
+\midrule
+orbit\_only      & 1208.6 & 687.4  & $1.76\times$ & 0.0121 \\
+fov\_sweep       & 1218.9 & 692.0  & $1.76\times$ & 0.0177 \\
+roughness\_orbit & 2757.2 & 2295.1 & $1.20\times$ & 0.0082 \\
+specular\_orbit  & 2828.9 & 2311.9 & $1.22\times$ & 0.0087 \\
+irradiance\_orbit& 2776.6 & 2321.4 & $1.20\times$ & 0.0080 \\
+roughness\_fast  & 2801.7 & 2443.9 & $1.15\times$ & 0.0051 \\
+combined         & 2813.3 & 2342.2 & $1.20\times$ & 0.0205 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{RQ2：静止相机材质动画。}
+表~\ref{tab:static} 给出 shader-ball / room / tree 上九组序列。
+Layered 相对完整 RF 约 $3\times$，相对 CF 为 $1.12$--$1.27\times$（全部 PASS）：VI 已缓存后跳过 VD 仍有收益。
+tree 相对 CF 收益（约 $1.26$--$1.27\times$）高于 shader-ball（约 $1.12\times$），与单次 RF/VD 成本结构及可跳过比例有关。
+静止相机下 warp 压力低，残差主要来自隔帧材质变化，并在下次指纹失效时纠正。
+shader-ball 上完整 RF 累积计时约 $15.7\,\mathrm{s}$ 量级，Layered 约 $5.2$--$5.3\,\mathrm{s}$，CF 约 $5.9\,\mathrm{s}$：VI 已缓存后跳过 VD 仍有边际价值。
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\caption{静止相机材质动态。全部 PASS。}
+\label{tab:static}
+\begin{tabular}{lcccc}
+\toprule
+用例 & vs\,RF & vs\,CF & absL1 & PSNR \\
+\midrule
+ball/rough  & $3.01\times$ & $1.12\times$ & 0.0061 & 55.4 \\
+ball/spec   & $2.97\times$ & $1.12\times$ & 0.0079 & 55.2 \\
+ball/irr    & $2.99\times$ & $1.12\times$ & 0.0061 & 55.2 \\
+room/rough  & $2.98\times$ & $1.18\times$ & 0.0123 & 53.4 \\
+room/spec   & $3.00\times$ & $1.19\times$ & 0.0156 & 53.5 \\
+room/irr    & $2.99\times$ & $1.18\times$ & 0.0120 & 53.4 \\
+tree/rough  & $2.99\times$ & $1.27\times$ & 0.0095 & 52.4 \\
+tree/spec   & $3.00\times$ & $1.27\times$ & 0.0039 & 49.7 \\
+tree/irr    & $2.96\times$ & $1.26\times$ & 0.0066 & 48.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{RQ3：失败与边界。}
+表~\ref{tab:fail} 摘录大运动结果。
+仅 orbit 可通过；room/combined 与 tree/combined 超过 absL1~$0.08$，但加速仍 $>1\times$——“更快”并不自动等于“可过闸门”。
+伪影来自平面深度近似与遮挡暴露造成的 warp 撕裂，而非 Direct-follow 失效。
+ball/combined 仍 PASS 但逼近闸门（$0.0663$），提示需按场景调节预算。
+同场景 orbit 通过而 combined 失败，说明问题在运动幅度与组合动态，而非场景本身不可渲染。
+应收紧 $\theta_{\mathrm{hard}}/N_{\max}$、加强深度/遮挡，或对过场采用保守预设，而不是退回纠缠的 $N$。
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\caption{大运动摘录（相对 CF）。FAIL 标定 warp 边界，不否定 DI 分治。}
+\label{tab:fail}
+\begin{tabular}{lccc}
+\toprule
+用例 & 加速 & absL1 & 闸门 \\
+\midrule
+ball/orbit     & $1.47\times$ & 0.0225 & PASS \\
+ball/combined  & $1.12\times$ & 0.0663 & PASS \\
+room/orbit     & $1.66\times$ & 0.0546 & PASS \\
+room/combined  & $1.17\times$ & 0.1092 & FAIL \\
+tree/orbit     & $1.94\times$ & 0.0245 & PASS \\
+tree/combined  & $1.25\times$ & 0.0830 & FAIL \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{RQ4：消融与实验口径。}
+关闭 soft defer 会增加 RF 调用、降低加速，说明与式~\eqref{eq:hard} 配套的软规则确有贡献。
+未训练 C1 mix（$\beta>0$）可能引入伪影：可学性 $\neq$ 免费加速器。
+Direct-follow 改善产品观感，但不进入 vs-CF 闸门，以免把 absL1 预算花在着色器不匹配上。
+半分辨率神经通道可进一步提速，但违反质量锁定，不作主结果。
+验收清单：（i）可单独可视化 $D$、$I$、$\alpha I$；（ii）RF 锚点下 speedup $>1$；（iii）mean absL1~$<0.08$；（iv）FAIL 可归因到 warp/遮挡而非合同回退。
+实践上线顺序：VI Cache $\rightarrow$ Hybrid $\rightarrow$ 质量锁定 Layered $\rightarrow$ 产品 Direct-follow / 已训练 C1。
+
+\noindent\textbf{威胁效度。}
+内部：绝对毫秒含 Python/\allowbreak PyTorch 开销并随驱动波动；我们强调相对加速。
+外部：场景以研究网格与材质动画为主，非影视级资产；三角数受 RF 上限约束~\cite{zeng2025renderformer}。
+构造：absL1 是工程闸门，辅以 PSNR 与定性接触表。
+结论：不把产品 Direct-follow 计为 vs-CF 质量成功，也不把 FAIL 解释为 DI 分治失败。
+
+\section{讨论与结论}
+\label{sec:concl}
+CacheFormer 冻结 RenderFormer，打开 DI 软件合同，使间接成为可复用缓冲、直接可跟帧。
+VI 缓存与分层时域复用在明确质量闸门下带来消费级 GPU 加速；大运动失败标定 warp 边界，而非否定合同。
+把合同层旋钮（$\alpha$、Direct-follow、C1 mix）与 skip 检测器分开，使失败可诊断、回滚局部。
+局限包括：图像域 C1 仍依赖整图 $N$、平面深度 warp 脆弱、动态几何使 VI 缓存变冷，以及在缺少异步 $I$ 调度时距引擎 $60\,\mathrm{FPS}$ 目标仍有距离~\cite{akenine2018rtr}。
+本系统面向交互预览与编辑器漫游，不声称替代电影级最终帧路径追踪。
+未来工作包括特征级间接头、运动向量深度、更强遮挡处理、$D$ 与 $N$ 的可微对齐~\cite{laine2020nvdiffrast}，以及面向引擎的异步间接预算~\cite{mueller2021nrc}。
+
+\section{致谢}
+This work was supported in part by the National Natural Science Foundation of China (Grant No.~62472083).
+
+\bibliographystyle{IEEEbib}
+\bibliography{refs}
+
+\end{document}

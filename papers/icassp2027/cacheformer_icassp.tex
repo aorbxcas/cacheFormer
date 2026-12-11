@@ -1,0 +1,388 @@
+% ICASSP 2027 submission draft (4+1 pages)
+% Compile: pdflatex -> bibtex -> pdflatex -> pdflatex
+\documentclass{article}
+\usepackage{spconf}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,backgrounds}
+\usepackage{hyperref}
+\hypersetup{colorlinks=false,hidelinks=true}
+\graphicspath{{figures/}}
+
+\title{CacheFormer: Semantic Direct--Indirect Separation and Temporal Reuse for RenderFormer}
+\name{Lei Zhang, Ting Lu, Xiujin Shi, and Shan Chang}
+\address{School of Information and Intelligent Science,\\
+Donghua University, Shanghai, China}
+% No \thanks / \copyrightnotice: keep page-1 bottom-left empty (ICASSP submission)
+
+\begin{document}
+\ninept
+\maketitle
+
+\begin{abstract}
+Interactive global illumination (GI) is expensive, yet many pipelines update direct lighting every frame while caching smoother indirect lighting.
+RenderFormer predicts full HDR frames with GI from triangle tokens, but entangles direct and indirect in one output and uses globally attentive view-independent (VI) features, so triangle-level reuse fails and direct lighting cannot follow the camera independently.
+We present CacheFormer: without retraining official RenderFormer weights, we expose a software contract $L=D+\alpha I$, enable whole-scene VI fingerprint caching, hybrid synthesis with runtime direct, an optional residual indirect head, and a layered L1--L3 temporal stack (adaptive refresh, inverse-bilinear warp, optional cheap corrections).
+On a GTX~1660~SUPER with RenderFormer Large at $256^{2}$, Cornell Box dynamics yield $1.15$--$1.76\times$ speedup over a VI-cache-only baseline at mean absL1~$<0.08$; static-camera material animations reach $\sim 3\times$ versus full RenderFormer.
+Large-motion failures expose warp geometry limits rather than invalidating DI separation.
+\end{abstract}
+
+\begin{keywords}
+neural global illumination, hybrid rendering, temporal reuse, Transformers, RenderFormer
+\end{keywords}
+
+\section{Introduction}
+\label{sec:intro}
+The rendering equation decomposes outgoing radiance into emission and a hemisphere integral of BRDF-weighted incident light~\cite{kajiya1986,pharr2023pbrt}:
+\begin{equation}
+L(\mathbf{x},\omega_o)=L_e+\int_{\Omega}f_r L_i(\mathbf{x},\omega_i)\,|\cos\theta_i|\,d\omega_i.
+\label{eq:re}
+\end{equation}
+Interactive systems repeatedly exploit a practical split $L=L_{\mathrm{direct}}+L_{\mathrm{indirect}}$: direct lighting (with hard shadows) is view- and occlusion-sensitive and should update every frame, whereas indirect lighting varies more smoothly and admits caching, lower refresh rates, or learned approximations~\cite{ritschel2012,mueller2021nrc,bitterli2020,akenine2018rtr}.
+Neural radiance caching (NRC)~\cite{mueller2021nrc}, probes/DDGI~\cite{majercik2019ddgi}, and voxel cone tracing~\cite{crassin2011} instantiate this contract with different indirect representations.
+
+RenderFormer (RF)~\cite{zeng2025renderformer} tokenizes triangle attributes and predicts HDR images with GI via a view-independent Transformer (VI) followed by view-dependent decoding (VD), without per-scene fine-tuning~\cite{vaswani2017}.
+Two properties block interactive reuse: (i)~VI self-attention couples each triangle to global context, so triangle-hash caches essentially never hit; (ii)~the output is an entangled full-frame prediction $N$, so skipping RF freezes hard shadows together with indirect lighting.
+If one reuses an entire previous frame $N_{t-k}$, hard shadows lag; if one never skips, there is no reusable object to amortize the Transformer.
+
+Retraining a geometry--lighting disentangled network at RF scale is often prohibitive, and weaker indirect branches may discard mesh light-transport priors~\cite{mildenhall2020nerf,kerbl2023gs}.
+We instead freeze official RF weights and rewrite the \emph{pipeline contract}, then add caching and temporal reuse.
+Formally, interactive follow-ability needs two operations: \emph{Reuse} (skip expensive RF when an indirect buffer remains acceptable) and \emph{Replace$_D$} (update direct with a cheap runtime path).
+With only $N$ exposed, Reuse freezes direct and conflicts with Replace$_D$; the contract $L=D+\alpha I$ makes them compatible.
+Speedups then become evidence that the contract works, not a substitute for the contract.
+
+\textbf{Contributions:}
+(1)~formalize interactive GI follow-ability as reuse vs.\ cheap replacement, and propose the enabling contract $L=D+\alpha I$;
+(2)~instantiate VI fingerprint cache, hybrid synthesis, residual indirect head (C1), and layered L1--L3 scheduling on RF with explicit module boundaries;
+(3)~report speed--quality results on a consumer GPU with pass/fail gates, multi-scene material dynamics, and large-motion failure cases.
+
+\section{Related Work}
+\label{sec:related}
+Classical and real-time GI span path tracing, many-lights, LPV/VCT, probes, and reservoir resampling~\cite{ritschel2012,bitterli2020,crassin2011,majercik2019ddgi,akenine2018rtr}.
+These systems already differentiate update rates across lighting components---the principle we make explicit as a software interface on a frozen neural renderer.
+
+Neural rendering includes NeRF-style fields, hash encodings, and 3D Gaussian splatting~\cite{mildenhall2020nerf,kerbl2023gs}; radiance regression and neural radiosity approximate transport or shading~\cite{mueller2021nrc}.
+NRC is the closest conceptual neighbor: classical direct plus a learned indirect cache~\cite{mueller2021nrc}.
+RF instead ships a mesh-native Transformer prior trained offline~\cite{zeng2025renderformer}; our job is contract rewriting and scheduling, not retraining that prior.
+
+Temporal reuse via reverse reprojection, TAA, and SVGF trades history for compute~\cite{nehab2007,schied2017svgf}.
+After DI separation we warp an \emph{indirect} (or RF-anchored) buffer rather than an entangled full appearance, which changes both the error modes and the acceptance tests.
+Uncertainty-aware fusion motivates $\alpha$ as a trust knob that must not become a skip switch~\cite{mueller2021nrc}.
+
+\section{Method}
+\label{sec:method}
+Fig.~\ref{fig:overview} gives the system overview; Table~\ref{tab:roles} summarizes responsibilities.
+We keep four invariants: freeze $\Theta_{\mathrm{frozen}}$; semantic modules ($D$, $\alpha$, C1) never decide skips; skip logic uses only observables (empty buffer, fingerprint, rotation, skip budget, hole ratio); vs-CF comparisons use RF quality anchor at full resolution.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{fig_pipeline.png}
+\caption{CacheFormer pipeline (Prior / Contract / Reuse).
+Hit bypasses VI above the Prior row; refresh re-runs Prior into the buffer.}
+\label{fig:overview}
+\end{figure*}
+
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\caption{Module responsibilities (does / does not).}
+\label{tab:roles}
+\begin{tabular}{lll}
+\toprule
+Module & Does & Does not \\
+\midrule
+Runtime $D$ & Direct, hard shadows & Decide RF skip \\
+$\alpha$ & Indirect trust & Decide RF skip \\
+C1 head & Learnable residual $I$ & Act as accelerator alone \\
+L3 & When to refresh RF/$I$ & Rewrite GI physics \\
+L1 warp & View-follow reuse & Recompute neural $I$ \\
+L2 & Optional gate/mix & Default quality path \\
+VI cache & Skip VI if scene-static & Replace VD; triangle LRU \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{Frozen RF forward.}
+With triangle/texture/normal tensors $T$ and camera $C$,
+\begin{equation}
+N=\mathrm{VD}\big(\mathrm{VI}(T;\Theta_{\mathrm{frozen}}),C\big).
+\label{eq:rf}
+\end{equation}
+When geometry/materials are fixed and only the camera moves, VI features can be reused; camera changes still require VD.
+
+\noindent\textbf{Semantic contract and hybrid synthesis.}
+Runtime direct $D$ (rasterization + shadows~\cite{williams1978,laine2020nvdiffrast}) and confidence $\alpha\in[0,1]$ define
+\begin{equation}
+I=\max(N-D,0),\qquad L=D+\alpha I.
+\label{eq:hybrid}
+\end{equation}
+Product reuse is
+\begin{equation}
+L_t=D_t+\alpha\,\mathcal{W}(I_{t-k}),
+\label{eq:reuse}
+\end{equation}
+so direct follows every frame while indirect may be stale and warped~\cite{nehab2007,schied2017svgf}.
+$\alpha\!\to\!1$ trusts neural indirect; $\alpha\!\to\!0$ falls back to classical direct for debugging or extreme dynamics.
+Invariant: $\alpha$ and $D$ affect synthesis only---never the skip decision.
+The $\max(\cdot,0)$ clamp keeps residual energy non-negative when $N$ and $D$ disagree; the split is a schedulable contract, not a path-integral identity.
+In quality-locked experiments we intentionally disable Direct-follow so absL1 measures scheduling/warp error rather than shader mismatch.
+
+\noindent\textbf{VI fingerprint cache.}
+For batch size~1 we hash camera-free inputs
+\begin{equation}
+k=\mathrm{SHA256}(T_{\mathrm{tri}},T_{\mathrm{tex}},T_{\mathrm{n}},M).
+\label{eq:fp}
+\end{equation}
+On hit, skip VI and run VD only; store VI features in an LRU (optionally CPU-resident, migrated on hit).
+Texture channels must match model preprocessing (including log-radiance coding) to avoid false hits.
+Triangle-level LRU remains ineffective under global attention; this cache is whole-scene and targets editor walkthroughs where the camera moves but the scene is static.
+For batch size $>1$ we bypass the cache to avoid cross-sample fingerprint collisions.
+VI cache alone cannot answer ``why are hard shadows correct after skipping VD'': it still runs VD to produce entangled $N$.
+Layered can skip VD only because the contract allows stale $I$ (product path) or RF-anchored isolation (comparison path).
+
+\noindent\textbf{Residual indirect head (C1).}
+Hybrid still extracts $I$ post hoc from $N$.
+A small residual CNN~\cite{he2016resnet} predicts $\Delta$ from $(D,N,\mathrm{depth})$ so
+\begin{equation}
+I_{\mathrm{pred}}=\mathrm{ReLU}\big(\mathrm{ReLU}(N-D)+\Delta\big),
+\label{eq:c1}
+\end{equation}
+supervised by $I^{\star}=\max(L_{\mathrm{GT}}-D,0)$ with RF-pseudo or path-traced GT and optional perceptual terms~\cite{zhang2018lpips,wang2004ssim}.
+Only the head is trained; RF stays frozen.
+Optional skip-frame mix
+\begin{equation}
+I'=(1-\beta)I_{\mathrm{warp}}+\beta I_{\mathrm{head}}
+\label{eq:mix}
+\end{equation}
+uses $\beta=0$ in quality-locked runs.
+C1 improves learnability of indirect light and prepares a future dedicated indirect path; it does not by itself reduce Transformer calls.
+Cold-start datasets can be baked from scene H5 renders with RF as pseudo-GT before introducing path-traced supervision.
+
+\noindent\textbf{Layered L1--L3.}
+Fig.~\ref{fig:l3} sketches the refresh decision.
+\textbf{L3} decides RF refresh.
+Let $n$ be frames since the last refresh and $\Delta\theta$ the camera rotation since then.
+Hard refresh triggers on empty buffer, fingerprint change, or
+\begin{equation}
+(\Delta\theta\geq\theta_{\mathrm{hard}})\ \mathrm{or}\ (n_{\mathrm{skip}}\geq N_{\max}).
+\label{eq:hard}
+\end{equation}
+Soft interval refresh requires $(n\geq R)\land(\Delta\theta\geq\theta_{\mathrm{soft}})$; otherwise we \emph{defer} and keep warping under small motion.
+Logs record refresh reasons (\texttt{empty}/\texttt{fingerprint}/\texttt{hard-rot}/\texttt{max-skip}/\texttt{soft-interval}) for failure triage.
+Typical starting knobs: $R{=}3$, $\theta_{\mathrm{hard}}{\approx}25^{\circ}$, $\theta_{\mathrm{soft}}{\approx}20^{\circ}$, $N_{\max}\!\ge\!R$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  >=Latex,
+  every node/.style={align=center},
+  box/.style={draw,rounded corners=1.5pt,inner sep=3pt,
+              minimum width=2.45cm,minimum height=0.7cm},
+  dec/.style={draw,diamond,aspect=2.35,inner sep=1.5pt,
+              fill=orange!16,draw=orange!70!black},
+  arr/.style={->,thick,shorten >=0.5pt,shorten <=0.5pt},
+  lab/.style={font=\tiny,inner sep=1pt}
+]
+% vertical spine (equal gaps)
+\node[box,fill=gray!12] (s) at (0,0) {New frame\\$k$, $\Delta\theta$, $n$};
+\node[dec] (e)    at (0,-1.45) {empty / fp\\change?};
+\node[dec] (h)    at (0,-2.95) {hard rot /\\max skip?};
+\node[dec] (soft) at (0,-4.45) {soft\\interval?};
+\node[box,fill=orange!22,draw=orange!70!black] (wp) at (0,-5.85)
+  {Skip: L1 (+L2)};
+% Refresh aligned to middle diamond center
+\node[box,fill=green!18,draw=green!50!black,minimum height=1.05cm]
+  (rf) at (3.65,-2.95) {Refresh RF\\write buffer};
+
+\draw[arr] (s)--(e);
+\draw[arr] (e)--node[lab,left=1.5pt]{no}(h);
+\draw[arr] (h)--node[lab,left=1.5pt]{no}(soft);
+\draw[arr] (soft)--node[lab,left=1.5pt]{no}(wp);
+
+% yes stubs + single vertical bus + one arrow into Refresh
+\coordinate (yt) at (1.55,-1.45);
+\coordinate (ym) at (1.55,-2.95);
+\coordinate (yb) at (1.55,-4.45);
+\draw[-,thick] (e.east)--node[lab,above=0.8pt]{yes}(yt);
+\draw[-,thick] (h.east)--node[lab,above=0.8pt]{yes}(ym);
+\draw[-,thick] (soft.east)--node[lab,above=0.8pt]{yes}(yb);
+\draw[-,thick] (yt)--(yb);
+\draw[arr] (ym)--(rf.west);
+
+\node[font=\tiny,text=black!55,anchor=north]
+  at (0.9,-6.35)
+  {Left: no-chain to warp \textperiodcentered\ Right: yes-bus merges into Refresh};
+\end{tikzpicture}
+\caption{L3 refresh policy. Left: no-chain continues to warp. Right: yes-bus merges into Refresh.}
+\label{fig:l3}
+\end{figure}
+
+
+\textbf{L1} inverse-bilinear warps buffered fused/$I$ with previous depth $z$:
+\begin{equation}
+\mathbf{X}=C_{\mathrm{prev}}^{-1}(u,v,z),\qquad (u',v')=\pi(C_{\mathrm{now}}\mathbf{X}).
+\label{eq:warp}
+\end{equation}
+Holes from bounds/occlusion are filled (neighborhood diffusion / small box filter); a high hole ratio forces refresh.
+We default to analytic planar depth for a minimal viable path; large motions break this assumption (Sec.~\ref{sec:exp}).
+Unlike SVGF~\cite{schied2017svgf}, L1 does not denoise Monte Carlo samples---RF outputs are deterministic network predictions---so the task is geometric transport of stale indirect.
+
+\textbf{L2} optionally applies a lighting gate
+\begin{equation}
+I\leftarrow I\cdot\mathrm{clamp}\!\left(\frac{\ell(D_{\mathrm{now}})}{\ell(D_{\mathrm{warp}})},a,b\right),
+\label{eq:l2}
+\end{equation}
+inspired by dirty-region cues in NRC~\cite{mueller2021nrc}; strength defaults to $0$ for fair comparisons.
+
+\noindent\textbf{End-to-end frame loop.}
+Each frame: (1)~read camera/scene tensors and compute $k$, $\Delta\theta$; (2)~apply L3; (3)~on refresh, run RF (VI may hit), write fused/$I$/depth/extrinsics; (4)~on skip, L1 then optional L2; (5)~emit hybrid $D{+}\alpha I$ or RF-anchored warped HDR depending on the quality anchor.
+
+\noindent\textbf{Complexity sketch.}
+Let $T_{\mathrm{full}}$, $T_{\mathrm{vd}}$, $T_{\mathrm{w}}$ be costs of full RF, VD-only, and warp, with $T_{\mathrm{w}}\!\ll\!T_{\mathrm{vd}}\!\ll\!T_{\mathrm{full}}$.
+With average refresh every $R$ frames and high VI hit rate, CF costs $\approx T_{\mathrm{vd}}$ while Layered costs $\approx(1/R)T_{\mathrm{vd}}+(1-1/R)T_{\mathrm{w}}$, so speedup vs.\ CF approaches $R$ as $T_{\mathrm{w}}/T_{\mathrm{vd}}\!\to\!0$.
+Relative to full RF on static scenes, gains can approach $R\cdot(T_{\mathrm{full}}/T_{\mathrm{vd}})$, consistent with the ${\approx}3\times$ regime in Table~\ref{tab:static}.
+Material animation invalidates fingerprints and raises refresh rate, matching the lower $1.15$--$1.22\times$ regime in Table~\ref{tab:cbox}.
+
+\noindent\textbf{Retrain vs.\ pure-cache alternatives.}
+Retraining a separated large model either recreates RF-scale data/compute needs or risks losing mesh transport consistency if the indirect branch is too weak~\cite{zeng2025renderformer}.
+Pure VI cache helps camera-only motion but still runs VD every frame; skipping VD without DI separation freezes direct lighting.
+CacheFormer keeps the frozen prior and adds a contract layer that makes both VI reuse and VD skipping well-defined.
+
+\section{Experiments}
+\label{sec:exp}
+\noindent\textbf{Setup.}
+NVIDIA GTX~1660~SUPER; RenderFormer Large; $256\times256$ HDR; PyTorch~\cite{paszke2019pytorch}.
+Baselines: full RF (VI+VD every frame); CacheFormer (CF: VI fingerprint cache + VD every frame); Layered L1--L3 (ours, with VI cache enabled).
+Gates: $\mathrm{speedup}=t_{\mathrm{CF}}/t_{\mathrm{L123}}>1$ and
+\begin{equation}
+\mathrm{absL1}=\frac{1}{|\Omega|}\sum_{p\in\Omega}\big|L_p^{\mathrm{L123}}-L_p^{\mathrm{CF}}\big|<0.08
+\label{eq:absl1}
+\end{equation}
+at full resolution with RF quality anchor (warp RF HDR; Direct-follow off; L2/C1 mix off).
+We also report PSNR for context~\cite{wang2004ssim}.
+Dynamics cover orbit, FOV, roughness/specular/irradiance orbits, fast roughness, and combined motions.
+Timing is relative within one process to reduce thermal/driver noise.
+Refresh frames should be near-zero error; residuals concentrate on skip frames.
+
+\noindent\textbf{RQ1: Cornell dynamics vs.\ CF.}
+Table~\ref{tab:cbox} shows all seven cases PASS.
+Camera-dominated orbits reach $1.76\times$ at absL1 $0.012$--$0.018$ (PSNR ${\approx}41$--$42\,\mathrm{dB}$);
+material/lighting-dominated cases yield $1.15$--$1.22\times$ with smaller absL1 (PSNR up to $61.7\,\mathrm{dB}$ on roughness\_fast), matching higher refresh under fingerprint invalidation.
+Combined motion still passes ($1.20\times$, absL1~$0.0205$), indicating remaining headroom before the gate.
+Higher speedup often pairs with slightly lower PSNR; both metrics must be read together.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\caption{Cornell Box dynamics vs.\ CacheFormer (quality-locked).}
+\label{tab:cbox}
+\begin{tabular}{lcccc}
+\toprule
+Case & CF\,ms & L123\,ms & Speedup & absL1 \\
+\midrule
+orbit\_only      & 1208.6 & 687.4  & $1.76\times$ & 0.0121 \\
+fov\_sweep       & 1218.9 & 692.0  & $1.76\times$ & 0.0177 \\
+roughness\_orbit & 2757.2 & 2295.1 & $1.20\times$ & 0.0082 \\
+specular\_orbit  & 2828.9 & 2311.9 & $1.22\times$ & 0.0087 \\
+irradiance\_orbit& 2776.6 & 2321.4 & $1.20\times$ & 0.0080 \\
+roughness\_fast  & 2801.7 & 2443.9 & $1.15\times$ & 0.0051 \\
+combined         & 2813.3 & 2342.2 & $1.20\times$ & 0.0205 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{RQ2: Static camera, material animation.}
+Table~\ref{tab:static} reports nine sequences on shader-ball / room / tree.
+Layered reaches ${\approx}3\times$ vs.\ full RF and $1.12$--$1.27\times$ vs.\ CF (all PASS): after VI is cached, skipping VD still helps when the camera is still.
+Tree gains more vs.\ CF (${\approx}1.26$--$1.27\times$) than shader-ball (${\approx}1.12\times$), reflecting different RF/VD cost structures and skippable fractions.
+Warp pressure is low with a static camera; residual error mainly comes from deferred material updates corrected at the next fingerprint miss.
+On shader-ball, full RF is ${\approx}15.7\,\mathrm{s}$/frame-scale in our accumulated timing, Layered ${\approx}5.2$--$5.3\,\mathrm{s}$, and CF ${\approx}5.9\,\mathrm{s}$: the marginal value of skipping VD remains after VI caching.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\caption{Static-camera material dynamics. All PASS.}
+\label{tab:static}
+\begin{tabular}{lcccc}
+\toprule
+Case & vs\,RF & vs\,CF & absL1 & PSNR \\
+\midrule
+ball/rough  & $3.01\times$ & $1.12\times$ & 0.0061 & 55.4 \\
+ball/spec   & $2.97\times$ & $1.12\times$ & 0.0079 & 55.2 \\
+ball/irr    & $2.99\times$ & $1.12\times$ & 0.0061 & 55.2 \\
+room/rough  & $2.98\times$ & $1.18\times$ & 0.0123 & 53.4 \\
+room/spec   & $3.00\times$ & $1.19\times$ & 0.0156 & 53.5 \\
+room/irr    & $2.99\times$ & $1.18\times$ & 0.0120 & 53.4 \\
+tree/rough  & $2.99\times$ & $1.27\times$ & 0.0095 & 52.4 \\
+tree/spec   & $3.00\times$ & $1.27\times$ & 0.0039 & 49.7 \\
+tree/irr    & $2.96\times$ & $1.26\times$ & 0.0066 & 48.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{RQ3: Failures and boundaries.}
+Table~\ref{tab:fail} excerpts large-motion results.
+Orbit-only cases pass; room/combined and tree/combined exceed absL1~$0.08$ while still $>1\times$ faster---``faster'' is not automatically ``acceptable''.
+Artifacts are warp tears from planar-depth approximations and disocclusion---not Direct-follow failures.
+ball/combined remains PASS but near the gate ($0.0663$), suggesting scene-dependent budgets.
+Same-scene orbit PASS vs.\ combined FAIL localizes the issue to motion magnitude and coupled dynamics, not scene unrenderability.
+Tighter $\theta_{\mathrm{hard}}/N_{\max}$, better depth/occlusion tests, or conservative presets for cutscenes address this without reverting to entangled $N$.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\caption{Large-motion excerpt (vs.\ CF). FAIL bounds warp, not DI separation.}
+\label{tab:fail}
+\begin{tabular}{lccc}
+\toprule
+Case & Speedup & absL1 & Gate \\
+\midrule
+ball/orbit     & $1.47\times$ & 0.0225 & PASS \\
+ball/combined  & $1.12\times$ & 0.0663 & PASS \\
+room/orbit     & $1.66\times$ & 0.0546 & PASS \\
+room/combined  & $1.17\times$ & 0.1092 & FAIL \\
+tree/orbit     & $1.94\times$ & 0.0245 & PASS \\
+tree/combined  & $1.25\times$ & 0.0830 & FAIL \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{RQ4: Ablations and protocol.}
+Disabling soft defer increases RF calls and lowers speedup, confirming Eq.~\eqref{eq:hard}'s companion soft rule matters.
+Untrained C1 mix ($\beta>0$) can inject artifacts: learnability $\neq$ a free accelerator.
+Direct-follow improves product feel but is excluded from vs-CF gates to avoid spending absL1 budget on shader mismatch.
+Half-resolution neural passes can inflate speedup but violate quality lock and are not reported as main results.
+Acceptance checklist: (i)~visualizable $D$, $I$, $\alpha I$; (ii)~speedup $>1$ under RF anchor; (iii)~mean absL1~$<0.08$; (iv)~FAIL cases attributable to warp/occlusion, not contract rollback.
+Practical rollout: VI cache $\rightarrow$ Hybrid $\rightarrow$ quality-locked Layered $\rightarrow$ product Direct-follow / trained C1.
+
+\noindent\textbf{Threats to validity.}
+Internal: absolute milliseconds include Python/PyTorch overhead and vary with drivers; we emphasize relative speedups.
+External: scenes are research meshes/material animations, not film-scale assets; triangle counts follow RF limits~\cite{zeng2025renderformer}.
+Construct: absL1 is an engineering gate, complemented by PSNR and qualitative contact sheets.
+Conclusion: we do not count product Direct-follow as vs-CF quality success, nor interpret FAIL as DI-separation failure.
+
+\section{Discussion and Conclusion}
+\label{sec:concl}
+CacheFormer freezes RenderFormer and opens a DI software contract so indirect light becomes a reusable buffer while direct light can follow the frame.
+VI caching plus layered temporal reuse yields consumer-GPU speedups under explicit quality gates; large-motion failures bound the warp, not the contract.
+Keeping contract-layer knobs ($\alpha$, Direct-follow, C1 mix) separate from skip detectors keeps failures diagnosable and rollbacks local.
+Limitations include image-domain C1 still depending on full-frame $N$, fragile planar-depth warps, cold VI caches under dynamic geometry, and distance from engine $60\,\mathrm{FPS}$ budgets without async $I$ scheduling~\cite{akenine2018rtr}.
+The system targets interactive preview and editor walkthroughs rather than final-frame film path tracing.
+Future work includes feature-level indirect heads, motion-vector depth, stronger occlusion handling, differentiable alignment of $D$ and $N$~\cite{laine2020nvdiffrast}, and engine-oriented async indirect budgets~\cite{mueller2021nrc}.
+
+\section{Acknowledgment}
+This work was supported in part by the National Natural Science Foundation of China (Grant No.~62472083).
+
+\bibliographystyle{IEEEbib}
+\bibliography{refs}
+
+\end{document}

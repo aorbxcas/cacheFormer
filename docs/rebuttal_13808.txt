@@ -1,0 +1,15 @@
+To the Area Chair — we write to calibrate the claims, not to contest scores.
+
+SCOPE OF OUR CLAIM. The paper claims a pipeline-level acceleration for a frozen RenderFormer: direct-indirect separation makes it possible to skip the expensive view-dependent decode while keeping direct light and shadows current. We do not claim a new GI representation, nor engine-ready 60 FPS. Reviewers reading the paper as validating Direct-follow (73BD, B2DA) or as proposing a real-time GI system (9F26) read a stronger claim than we make; Section 3 and Table 1 state the quality lock explicitly.
+
+WHY THE QUALITY LOCK. The main table disables Direct-follow and L2/C1 mixing so that absL1 isolates scheduling and warping error rather than shader mismatch. This is a measurement protocol, not a missing capability: Direct-follow is implemented and enabled in the product path. Under the same protocol, refreshing every frame reproduces full RenderFormer bit-exactly (absL1 = 0.0000, 346 ms vs 701.8 ms), so every reported error is attributable to skip frames.
+
+WHAT IS GENUINELY MISSING (WE CONCEDE). (i) No head-to-head against NRC/DDGI/VCT: these are reconstruction systems with different inputs and quality anchors, and we have not implemented them; our baselines are full RF, VI-cache-only, and no-skip. (ii) The Direct-follow study under moving lights is absent. (iii) Temporal metrics (tLP, flicker) are absent. (iv) Scenes are research meshes at 256^2, fixed by RenderFormer's training resolution.
+
+POST-SUBMISSION EVIDENCE. Thirteen controlled configurations on a 12-frame orbit: VI caching alone gives 3.03x (701.8 -> 231.6 ms); skipping decode on top gives a further 2.06x (231.6 -> 112 ms), 6.24x combined. A cost model, ratio x refresh + (1 - ratio) x skip, predicts 112.6 ms against 112 ms measured. Across 35 cases (5 scenes x 7 dynamics) we obtain 1.07-2.62x with 30/35 inside the absL1 < 0.08 gate, and we report the five combined-motion failures as the method's boundary.
+
+ONE FACTUAL CORRECTION. 9F26 states "absolute frame times of seconds per frame". 701.8 ms is uncached full RenderFormer; our steady-state cost is 112 ms, and 17 ms on skip frames.
+
+If the remaining concern is incremental novelty within a correct, honestly scoped paper, we accept that judgment. If the concern is that the speedups are unverified, or that the method cannot skip decode, the evidence above resolves it.
+
+We will add the Direct-follow study, temporal metrics, and the full ablation table to the camera-ready.
